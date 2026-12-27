@@ -155,6 +155,7 @@ struct Tile {
     int wantedLOD;
     bool pending;
     bool failed;
+    int incompleteLoads; // Loads where an indexed data file was unreadable.
 
     Tile()
         : plants(0),
@@ -165,7 +166,8 @@ struct Tile {
           loadedLOD(-1),
           wantedLOD(-1),
           pending(false),
-          failed(false) {}
+          failed(false),
+          incompleteLoads(0) {}
 };
 
 struct Request {
@@ -192,6 +194,7 @@ HWND windowHandle = 0;
 HDC deviceContext = 0;
 HGLRC renderingContext = 0;
 GLuint fontBase = 0;
+int fontWidth = 9; // Width of one fixed-pitch character in pixels.
 
 int viewportWidth = 1100;
 int viewportHeight = 750;
@@ -234,6 +237,7 @@ double unloadRadius = 850;
 double farPlane = 2000;
 size_t memoryBudget = 96 * 1024 * 1024;
 int lodBias = 1;
+double cacheFullDistance = 1e100; // Farthest distance the cache has room for.
 
 struct ViewerSettings {
     double viewDistance;
@@ -917,14 +921,24 @@ double tileDistance(const Tile& tile) {
     return std::sqrt(dx*dx + dz*dz);
 }
 
-// A terrain tile is visible only as one atomic scene unit. Optional data is
-// considered ready when no file was indexed for that terrain tile.
-bool tileReady(const Tile& tile) {
+// True when every data file indexed for this terrain tile is loaded.
+bool tileComplete(const Tile& tile) {
     return tile.mesh
         && (!groundEnabled || tile.groundFilename.empty() || tile.groundData)
         && (tile.vegetationFilename.empty() || tile.plants)
         && (tile.buildingFilename.empty() || tile.structures)
         && (tile.roadFilename.empty() || tile.roadsData);
+}
+
+// An unreadable data file is retried a few times. After that the tile is
+// shown without it, instead of staying invisible and reloading forever.
+const int maximumIncompleteLoads = 3;
+
+// A terrain tile is visible only as one atomic scene unit.
+bool tileReady(const Tile& tile) {
+    return tile.mesh
+        && (tileComplete(tile)
+            || tile.incompleteLoads >= maximumIncompleteLoads);
 }
 
 // Approximate CPU memory occupied by resident terrain, plants and buildings.
@@ -998,6 +1012,11 @@ void updateStreaming() {
         tile.groundData = result.groundData;
         buildGroundGroups(tile.mesh, tile.groundData, tile);
         tile.loadedLOD = result.lod;
+
+        if (tileComplete(tile))
+            tile.incompleteLoads = 0;
+        else if (tile.incompleteLoads < maximumIncompleteLoads)
+            ++tile.incompleteLoads;
     }
 
     // Evict terrain and its associated data together.
@@ -1022,6 +1041,9 @@ void updateStreaming() {
 
     size_t bytes = cacheBytes();
 
+    if (bytes < memoryBudget / 4 * 3)
+        cacheFullDistance = 1e100;
+
     // Keep your existing cache budget, evicting farthest data first.
     while (bytes > memoryBudget) {
         int farthest = -1;
@@ -1044,6 +1066,8 @@ void updateStreaming() {
 
         if (farthest < 0)
             break;
+
+        cacheFullDistance = farthestDistance;
 
         Tile& tile = tiles[farthest];
 
@@ -1095,23 +1119,12 @@ void updateStreaming() {
         bool needs =
             !tile.mesh
             || tile.loadedLOD != lod
-            || (
-                !tile.vegetationFilename.empty()
-                && !tile.plants
-            )
-            || (
-                !tile.buildingFilename.empty()
-                && !tile.structures
-            )
-            || (
-                !tile.roadFilename.empty()
-                && !tile.roadsData
-            )
-            || (
-                groundEnabled
-                && !tile.groundFilename.empty()
-                && !tile.groundData
-            );
+            || !tileReady(tile);
+
+        // Tiles beyond the distance where the cache filled up would only be
+        // evicted again as soon as they had been loaded.
+        if (!tile.mesh && distance >= cacheFullDistance)
+            continue;
 
         if (distance <= loadRadius
             && needs
@@ -1464,6 +1477,42 @@ void text(int x, int y, const char* value) {
     );
 }
 
+// Draw one block of text lines on a dark, see-through panel, so that the
+// text stays readable on top of the city.
+void drawTextPanel(int x, int y, const std::vector<std::string>& lines) {
+    const int rowHeight = 20;
+    const int padding = 8;
+    size_t longest = 0;
+
+    for (size_t i = 0; i < lines.size(); ++i)
+        longest = std::max(longest, lines[i].size());
+
+    const int right = x + (int)longest * fontWidth + padding * 2;
+    const int bottom = y + (int)lines.size() * rowHeight + padding;
+
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glColor4f(0.08f, 0.08f, 0.08f, 0.65f);
+
+    glBegin(GL_QUADS);
+    glVertex2i(x, y);
+    glVertex2i(x, bottom);
+    glVertex2i(right, bottom);
+    glVertex2i(right, y);
+    glEnd();
+
+    glDisable(GL_BLEND);
+    glColor3f(1, 1, 1);
+
+    for (size_t i = 0; i < lines.size(); ++i) {
+        text(
+            x + padding,
+            y + 18 + (int)i * rowHeight,
+            lines[i].c_str()
+        );
+    }
+}
+
 void drawOverlay() {
     glMatrixMode(GL_PROJECTION);
     glPushMatrix();
@@ -1481,12 +1530,13 @@ void drawOverlay() {
 
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_LIGHTING);
-    glColor3f(1, 1, 1);
+    glDisable(GL_CULL_FACE);
 
-    char status[256];
+    std::vector<std::string> lines;
+    char line[256];
 
     std::sprintf(
-        status,
+        line,
         "%s | %.0f FPS | %d tiles | %lu terrain triangles | %.1f MB cache",
         orbitMode ? "Orbit" : "Flight",
         fps,
@@ -1494,69 +1544,44 @@ void drawOverlay() {
         drawnTriangles,
         cacheBytes() / (1024.0 * 1024.0)
     );
-
-    text(12, 22, status);
-
-        char roadStatus[192];
-
-    std::sprintf(
-        roadStatus,
-        "Roads: %s | %lu drawn | %lu triangles | %u indexed tiles | %ld load errors",
-        roads::enabled ? "on" : "off",
-        roads::drawnRoads,
-        roads::drawnTriangles,
-        roads::indexedTileCount(),
-        roads::failedLoadCount()
-    );
-
-    text(12, 190, roadStatus);
-
+    lines.push_back(line);
 
     if (helpVisible) {
-        text(
-            12, 46,
-            "Tab: camera  F1: help  F2: wireframe  F3: vegetation  F4: buildings F6: roads"
+        lines.push_back(
+            "Tab: camera  F1: help  F2: wireframe  F3: vegetation  "
+            "F4: buildings  F6: roads"
         );
-        text(
-            12, 66,
+        lines.push_back(
             "WASD: move    Q/E: down/up    Shift: faster"
         );
-        text(
-            12, 86,
+        lines.push_back(
             "Flight: right-drag look; wheel changes speed"
         );
-        text(
-            12, 106,
+        lines.push_back(
             "Orbit: left-drag rotate; right-drag pan; wheel zoom"
         );
-        text(
-            12, 126,
+        lines.push_back(
             "Home: world view  F5: building sample  Esc: settings"
         );
     }
 
-    char vegetationStatus[128];
-
     std::sprintf(
-        vegetationStatus,
+        line,
         "Vegetation: %s | %lu plants drawn",
         vegetation::enabled ? "on" : "off",
         vegetation::drawnPlants
     );
-    text(12, 150, vegetationStatus);
+    lines.push_back(line);
 
-    char groundStatus[128];
     std::sprintf(
-        groundStatus,
+        line,
         "Ground textures: %s",
         groundEnabled ? "on" : "off"
     );
-    text(12, 170, groundStatus);
-
-    char buildingStatus[192];
+    lines.push_back(line);
 
     std::sprintf(
-        buildingStatus,
+        line,
         "Buildings: %s | %lu drawn | %lu triangles | %u indexed tiles | %ld load errors",
         buildings::enabled ? "on" : "off",
         buildings::drawnBuildings,
@@ -1564,8 +1589,22 @@ void drawOverlay() {
         buildings::indexedTileCount(),
         buildings::failedLoadCount()
     );
-    text(12, 170, buildingStatus);
+    lines.push_back(line);
 
+    std::sprintf(
+        line,
+        "Roads: %s | %lu drawn | %lu triangles | %u indexed tiles | %ld load errors",
+        roads::enabled ? "on" : "off",
+        roads::drawnRoads,
+        roads::drawnTriangles,
+        roads::indexedTileCount(),
+        roads::failedLoadCount()
+    );
+    lines.push_back(line);
+
+    drawTextPanel(4, 4, lines);
+
+    glEnable(GL_CULL_FACE);
     glEnable(GL_DEPTH_TEST);
 
     glPopMatrix();
@@ -2319,6 +2358,10 @@ bool initializeOpenGL(HINSTANCE instance) {
 
     HGDIOBJ oldFont =
         SelectObject(deviceContext, font);
+
+    TEXTMETRICA metrics;
+    if (GetTextMetricsA(deviceContext, &metrics))
+        fontWidth = metrics.tmAveCharWidth;
 
     BOOL fontOK = wglUseFontBitmapsA(
         deviceContext, 0, 256, fontBase
