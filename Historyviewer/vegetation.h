@@ -57,10 +57,22 @@ Data* load(const std::string& filename, bool (*cancelled)());
 // Configure range, density, and available LODs for Low/Medium/High.
 void setPreset(int preset);
 
+// Configure the number of upright intersecting billboard cards.
+// Presets use 2 for Low, 3 for Medium, and 4 for High.
+void setBillboardCount(int count);
+
+// Override preset detail without changing tile residency or tile readiness.
+// densityDivisor renders approximately one of every N placements.
+void setRenderSettings(
+    int minimumLod,
+    int billboardCount,
+    int densityDivisor
+);
+
 // Begin one frame's vegetation collection.
 void beginFrame();
 
-// Cull cells and collect visible billboard vertices.
+// Collect billboard vertices from a terrain tile already deemed visible.
 // Camera and origin use your existing viewer coordinate system.
 void collect(
     const Data* data,

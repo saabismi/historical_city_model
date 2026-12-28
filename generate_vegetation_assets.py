@@ -3,8 +3,8 @@
 Generate stylized Finnish vegetation billboard assets automatically.
 
 Usage:
-    python generate_vegetation.py -o vegetation_assets
-    python generate_vegetation.py -o vegetation_assets \
+    python generate_vegetation_assets.py -o vegetation_assets
+    python generate_vegetation_assets.py -o vegetation_assets \
         --variants 3 --size 1024 --overwrite
 
 Arguments:
@@ -15,16 +15,19 @@ Arguments:
     --overwrite       Allow replacement of generated files.
 
 Each asset contains:
-    near_front.png, near_side.png
-    medium_front.png, medium_side.png
-    far.png
+    near_front.png, near_side.png, near_third.png, near_fourth.png
+    medium_front.png, medium_side.png, medium_third.png, medium_fourth.png
+    far_front.png, far_side.png, far_third.png, far_fourth.png
     preview.png       Shows the intended world-space proportions.
     asset.json       Dimensions, pivot, and LOD definitions.
 
 vegetation.json indexes all generated assets.
 
+Each LOD provides four intersecting upright billboard views. The viewer
+selects two, three, or four of these views for Low, Medium, and High presets.
 These are procedural visual approximations, not botanical reconstructions.
-Textures use alpha-tested transparency. Viewer integration is separate.
+Textures use alpha-tested transparency. The packer converts these PNGs to
+the viewer's V4 texture package; placement data is handled separately.
 
 Requires: Pillow, NumPy.
 """
@@ -40,14 +43,16 @@ from PIL import Image, ImageDraw
 
 
 # Tree heights and widths are measured in metres.
-# Width is derived from height * width_ratio.
+# Width is derived from height * width_ratio. The ratio describes the
+# foliage/branch envelope; trunks keep their separate species-specific
+# diameter ranges.
 #
 # All structure coordinates below use actual metre units. This keeps branch
 # lengths, crown widths, and trunk thickness consistent between projections.
 SPECIES = {
     "birch": {
         "height": (23, 30),
-        "width_ratio": (0.28, 0.36),
+        "width_ratio": (0.36, 0.46),
         "crown_bottom": (0.32, 0.40),
         "form": "birch",
         "foliage": (88, 132, 57),
@@ -57,7 +62,7 @@ SPECIES = {
     },
     "aspen": {
         "height": (24, 32),
-        "width_ratio": (0.23, 0.31),
+        "width_ratio": (0.31, 0.40),
         "crown_bottom": (0.40, 0.48),
         "form": "aspen",
         "foliage": (90, 137, 65),
@@ -67,7 +72,7 @@ SPECIES = {
     },
     "alder": {
         "height": (17, 24),
-        "width_ratio": (0.32, 0.42),
+        "width_ratio": (0.40, 0.52),
         "crown_bottom": (0.29, 0.38),
         "form": "alder",
         "foliage": (61, 109, 49),
@@ -77,7 +82,7 @@ SPECIES = {
     },
     "pine": {
         "height": (24, 32),
-        "width_ratio": (0.22, 0.30),
+        "width_ratio": (0.30, 0.40),
         "crown_bottom": (0.60, 0.69),
         "form": "pine",
         "foliage": (55, 95, 66),
@@ -87,7 +92,7 @@ SPECIES = {
     },
     "spruce": {
         "height": (25, 34),
-        "width_ratio": (0.17, 0.23),
+        "width_ratio": (0.24, 0.32),
         "crown_bottom": (0.17, 0.25),
         "form": "spruce",
         "foliage": (40, 82, 55),
@@ -568,14 +573,23 @@ def generate_asset(species, spec, variant, seed, size, output):
 
     structure = make_structure(spec, seed)
     front = render_view(species, spec, structure, size, 0)
-    side = render_view(species, spec, structure, size, math.pi / 2)
+    side = render_view(species, spec, structure, size, math.pi / 4)
+    third = render_view(species, spec, structure, size, math.pi / 2)
+    fourth = render_view(species, spec, structure, size, 3 * math.pi / 4)
 
     images = {
         "near_front.png": bleed_edges(front),
         "near_side.png": bleed_edges(side),
+        "near_third.png": bleed_edges(third),
+        "near_fourth.png": bleed_edges(fourth),
         "medium_front.png": reduced_texture(front, size // 2),
         "medium_side.png": reduced_texture(side, size // 2),
-        "far.png": reduced_texture(front, size // 4),
+        "medium_third.png": reduced_texture(third, size // 2),
+        "medium_fourth.png": reduced_texture(fourth, size // 2),
+        "far_front.png": reduced_texture(front, size // 4),
+        "far_side.png": reduced_texture(side, size // 4),
+        "far_third.png": reduced_texture(third, size // 4),
+        "far_fourth.png": reduced_texture(fourth, size // 4),
     }
 
     for name, image in images.items():
@@ -595,22 +609,29 @@ def generate_asset(species, spec, variant, seed, size, output):
         "lods": [
             {
                 "name": "near",
-                "representation": "crossed_cards",
+                "representation": "four_intersecting_vertical_cards",
                 "front": "near_front.png",
                 "side": "near_side.png",
+                "third": "near_third.png",
+                "fourth": "near_fourth.png",
                 "suggested_max_distance_metres": 60,
             },
             {
                 "name": "medium",
-                "representation": "crossed_cards",
+                "representation": "four_intersecting_vertical_cards",
                 "front": "medium_front.png",
                 "side": "medium_side.png",
+                "third": "medium_third.png",
+                "fourth": "medium_fourth.png",
                 "suggested_max_distance_metres": 150,
             },
             {
                 "name": "far",
-                "representation": "axial_billboard",
-                "front": "far.png",
+                "representation": "four_intersecting_vertical_cards",
+                "front": "far_front.png",
+                "side": "far_side.png",
+                "third": "far_third.png",
+                "fourth": "far_fourth.png",
                 "suggested_max_distance_metres": 300,
             },
         ],
@@ -671,13 +692,34 @@ def main():
             "Use card dimensions and pivot from asset.json.",
             "preview.png displays the intended card proportions.",
             "Separate texture LODs are not OpenGL mipmap chains.",
-            "Overhead canopy representation is not included.",
+            "All billboard planes remain vertical and world-upright.",
             "World placement and viewer integration are separate.",
         ],
     }
 
     (output / "vegetation.json").write_text(
         json.dumps(library, indent=2), encoding="utf-8"
+    )
+
+    species_catalog = {
+        "format": "vegetation_species_catalog_v1",
+        "species": [
+            {
+                "id": species,
+                "height_range_metres": list(spec["height"]),
+                "foliage_width_ratio": list(spec["width_ratio"]),
+                "asset_ids": [
+                    asset["id"]
+                    for asset in assets
+                    if asset["id"].startswith(species + "_")
+                ],
+            }
+            for species, spec in SPECIES.items()
+        ],
+    }
+    (output / "vegetation_species.json").write_text(
+        json.dumps(species_catalog, indent=2),
+        encoding="utf-8",
     )
 
     print(f"\nGenerated {len(assets)} assets in {output}")

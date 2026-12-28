@@ -22,13 +22,15 @@ using namespace std;
 
 namespace vegetation {
 
+static const int TEXTURES_PER_ASSET = 12;
+
 // Shared appearance data for one species variant.
 struct Asset {
     float width;       // Unscaled card width in metres.
     float height;      // Unscaled card height in metres.
     float pivotU;      // Horizontal trunk-base image coordinate.
     float pivotV;      // Vertical trunk-base image coordinate.
-    GLuint texture[5]; // Near front/side, medium front/side, far.
+    GLuint texture[12]; // Four upright cards for each distance LOD.
 };
 
 // Interleaved vertex format for texture-grouped CPU arrays.
@@ -55,8 +57,6 @@ struct PlantCandidate {
     const Plant* plant; // Resident plant instance.
     double x, y, z;    // Camera-relative trunk-base position.
     double distance;   // Distance to approximate card center.
-    double cameraYaw;
-    double cameraPitch;
 };
 
 // Reused each frame. This stores candidates, not billboard vertices.
@@ -71,10 +71,9 @@ static bool nearerPlant(
 }
 
 
-static double maximumDistance = 1000; // Vegetation render range.
-static float density = 0.65f;        // Stable instance retention threshold.
 static int minimumLOD = 0;          // Low preset can omit near detail.
-static unsigned long plantBudget = 15000; // Per-frame draw cap.
+static int billboardCount = 3;      // Low uses 2, Medium 3, High 4.
+static int densityDivisor = 1;      // Render one of every N placements.
 
 bool enabled = true;
 unsigned long drawnPlants = 0;
@@ -111,6 +110,28 @@ static std::string basename(const std::string& filename) {
     std::string::size_type position = filename.find_last_of("\\/");
     return position == std::string::npos
         ? filename : filename.substr(position + 1);
+}
+
+// Case-insensitive terrain filename key, matching buildings and roads.
+static std::string fileKey(const std::string& filename) {
+    std::string result = basename(filename);
+
+    for (std::size_t i = 0; i < result.size(); ++i) {
+        if (result[i] >= 'A' && result[i] <= 'Z')
+            result[i] = (char)(result[i] - 'A' + 'a');
+    }
+
+    std::string::size_type dot = result.find_last_of('.');
+    if (dot != std::string::npos)
+        result.erase(dot);
+
+    return result;
+}
+
+static bool fileExists(const std::string& filename) {
+    DWORD attributes = GetFileAttributesA(filename.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES
+        && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
 }
 
 
@@ -187,7 +208,7 @@ bool initialize(const std::string& folder, std::string& error) {
     std::ifstream file((folder + "\\assets.txt").c_str());
     std::string line;
 
-    if (!readLine(file, line) || line != "VEGETATION_ASSETS_V1") {
+    if (!readLine(file, line) || line != "VEGETATION_ASSETS_V4") {
         error = "Cannot read vegetation assets.txt.";
         return false;
     }
@@ -230,7 +251,7 @@ bool initialize(const std::string& folder, std::string& error) {
             return false;
         }
 
-        for (int texture = 0; texture < 5; ++texture) {
+        for (int texture = 0; texture < TEXTURES_PER_ASSET; ++texture) {
             if (!readLine(file, line)) {
                 error = "Missing vegetation texture path.";
                 shutdown();
@@ -284,12 +305,28 @@ bool initialize(const std::string& folder, std::string& error) {
             return false;
         }
 
-        tileFiles[basename(terrainName)] = joinPath(
-            folder, vegetationName
-        );
+        std::string filename = joinPath(folder, vegetationName);
+
+        if (!fileExists(filename)) {
+            std::string warning =
+                "Vegetation file missing, skipping: " + filename + "\n";
+            OutputDebugStringA(warning.c_str());
+            continue;
+        }
+
+        std::string key = fileKey(terrainName);
+
+        if (tileFiles.find(key) != tileFiles.end()) {
+            error = "Duplicate terrain entry in vegetation_index.txt:\n"
+                + terrainName;
+            shutdown();
+            return false;
+        }
+
+        tileFiles[key] = filename;
     }
 
-    batches.resize(assets.size() * 5);
+    batches.resize(assets.size() * TEXTURES_PER_ASSET);
     glBindTexture(GL_TEXTURE_2D, 0);
     return true;
 }
@@ -297,7 +334,7 @@ bool initialize(const std::string& folder, std::string& error) {
 
 std::string filenameForTerrain(const std::string& terrainFilename) {
     std::map<std::string, std::string>::const_iterator found =
-        tileFiles.find(basename(terrainFilename));
+        tileFiles.find(fileKey(terrainFilename));
 
     return found == tileFiles.end() ? "" : found->second;
 }
@@ -354,6 +391,7 @@ Data* load(const std::string& filename, bool (*cancelled)()) {
         if (!readBytes(file, &column, 4)
             || !readBytes(file, &row, 4)
             || !readBytes(file, &count, 4)
+            || totalRead > plantCount
             || count > plantCount - totalRead) {
             delete data;
             return 0;
@@ -388,10 +426,10 @@ Data* load(const std::string& filename, bool (*cancelled)()) {
                     || values[k] < -1e20f || values[k] > 1e20f)
                     valid = false;
 
-            if (!valid || values[3] <= 0 || values[4] <= 0) {
-                delete data;
-                return 0;
-            }
+            // Keep the rest of the tile renderable when one generated
+            // placement is corrupt or references a missing asset.
+            if (!valid || values[3] <= 0 || values[4] <= 0)
+                continue;
 
             plant.east = values[0];
             plant.south = values[1];
@@ -452,21 +490,39 @@ Data* load(const std::string& filename, bool (*cancelled)()) {
 // Choose practical starting settings; these are not hardware benchmarks.
 void setPreset(int preset) {
     if (preset == 0) {
-        maximumDistance = 350;
-        density = 0.5f;
         minimumLOD = 1;
-        plantBudget = 6000;
+        billboardCount = 2;
     } else if (preset == 1) {
-        maximumDistance = 1000;
-        density = 0.9f;
         minimumLOD = 0;
-        plantBudget = 15000;
+        billboardCount = 3;
     } else {
-        maximumDistance = 10000;
-        density = 1.0f;
         minimumLOD = 0;
-        plantBudget = 30000;
+        billboardCount = 4;
     }
+}
+
+void setBillboardCount(int count) {
+    billboardCount = std::max(2, std::min(4, count));
+}
+
+void setRenderSettings(int lod, int cards, int density) {
+    minimumLOD = std::max(0, std::min(2, lod));
+    billboardCount = std::max(2, std::min(4, cards));
+    densityDivisor = std::max(1, std::min(16, density));
+}
+
+static unsigned int placementHash(const Plant& plant) {
+    unsigned int hash = 2166136261u;
+    const unsigned int values[] = {
+        plant.asset,
+        (unsigned int)std::floor(plant.east * 10.0f),
+        (unsigned int)std::floor(plant.south * 10.0f),
+    };
+    for (std::size_t i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
+        hash ^= values[i];
+        hash *= 16777619u;
+    }
+    return hash;
 }
 
 // Clear frame data while retaining allocated capacity.
@@ -477,25 +533,6 @@ void beginFrame() {
     for (std::size_t i = 0; i < batches.size(); ++i)
         batches[i].clear();
 }
-
-// Conservative camera-relative AABB/frustum test.
-static bool visibleBox(
-    double xmin, double ymin, double zmin,
-    double xmax, double ymax, double zmax,
-    const double planes[6][4]
-) {
-    for (int p = 0; p < 6; ++p) {
-        double x = planes[p][0] >= 0 ? xmax : xmin;
-        double y = planes[p][1] >= 0 ? ymax : ymin;
-        double z = planes[p][2] >= 0 ? zmax : zmin;
-
-        if (planes[p][0]*x + planes[p][1]*y
-            + planes[p][2]*z + planes[p][3] < 0)
-            return false;
-    }
-    return true;
-}
-
 
 // Append one vertical card to its texture batch.
 // directionX/directionZ define the card's horizontal right direction.
@@ -531,93 +568,6 @@ static void appendCard(
     }
 }
 
-// Append a card facing the camera in both horizontal and vertical directions.
-//
-// Its pivot remains at the plant's base position. Unlike an axial billboard,
-// its top can tilt away from world-up to remain visible from high altitude.
-static void appendFacingCard(
-    std::vector<BillboardVertex>& batch,
-    const Asset& asset,
-    const Plant& plant,
-    double x, double y, double z
-) {
-    double width = asset.width * plant.widthScale;
-    double height = asset.height * plant.heightScale;
-
-    // Direction from the plant base toward the camera.
-    // Positions passed to this function are already camera-relative.
-    double nx = -x;
-    double ny = -y;
-    double nz = -z;
-
-    double length = std::sqrt(nx*nx + ny*ny + nz*nz);
-
-    if (length < 1e-6) {
-        nx = 0;
-        ny = 0;
-        nz = 1;
-    } else {
-        nx /= length;
-        ny /= length;
-        nz /= length;
-    }
-
-    // Horizontal right vector perpendicular to the facing direction.
-    double rx = nz;
-    double ry = 0;
-    double rz = -nx;
-
-    double rightLength = std::sqrt(rx*rx + rz*rz);
-
-    // Directly overhead, the horizontal facing direction is undefined.
-    if (rightLength < 1e-6) {
-        rx = 1;
-        ry = 0;
-        rz = 0;
-    } else {
-        rx /= rightLength;
-        rz /= rightLength;
-    }
-
-    // Card-up = facing direction cross card-right.
-    // This tilts the card toward an elevated camera.
-    double ux = ny*rz - nz*ry;
-    double uy = nz*rx - nx*rz;
-    double uz = nx*ry - ny*rx;
-
-    double left = -asset.pivotU * width;
-    double right = (1.0 - asset.pivotU) * width;
-    double bottom = -asset.pivotV * height;
-    double top = (1.0 - asset.pivotV) * height;
-
-    double horizontal[4] = { left, right, right, left };
-    double vertical[4] = { bottom, bottom, top, top };
-
-    float textureU[4] = { 0, 1, 1, 0 };
-    float textureV[4] = { 0, 0, 1, 1 };
-
-    for (int i = 0; i < 4; ++i) {
-        BillboardVertex vertex;
-
-        vertex.x = (float)(
-            x + rx*horizontal[i] + ux*vertical[i]
-        );
-        vertex.y = (float)(
-            y + ry*horizontal[i] + uy*vertical[i]
-        );
-        vertex.z = (float)(
-            z + rz*horizontal[i] + uz*vertical[i]
-        );
-
-        vertex.u = textureU[i];
-        vertex.v = textureV[i];
-        vertex.r = vertex.g = vertex.b = plant.tint;
-
-        batch.push_back(vertex);
-    }
-}
-
-
 // Collect vegetation candidates from visible cells.
 //
 // Budget selection is deferred until draw(), after every loaded tile has
@@ -633,38 +583,20 @@ void collect(
 ) {
     if (!enabled || !data) return;
 
-    const double maximumDistanceSquared =
-        maximumDistance * maximumDistance;
+    (void)planes;
+    (void)cameraYaw;
+    (void)cameraPitch;
 
     for (std::size_t i = 0; i < data->cells.size(); ++i) {
         const Cell& cell = data->cells[i];
 
-        double x0 = cell.xmin - originX - cameraX;
-        double x1 = cell.xmax - originX - cameraX;
-        double y0 = cell.ymin - originZ - cameraY;
-        double y1 = cell.ymax - originZ - cameraY;
-        double z0 = cell.zmin + originY - cameraZ;
-        double z1 = cell.zmax + originY - cameraZ;
-
-        // Restore the cell visibility test.
-        if (!visibleBox(x0, y0, z0, x1, y1, z1, planes))
-            continue;
-
-        double dx = std::max(x0, std::max(0.0, -x1));
-        double dy = std::max(y0, std::max(0.0, -y1));
-        double dz = std::max(z0, std::max(0.0, -z1));
-
-        if (dx*dx + dy*dy + dz*dz > maximumDistanceSquared)
-            continue;
-
         for (std::size_t j = 0; j < cell.plants.size(); ++j) {
             const Plant& plant = cell.plants[j];
-
-            // Apply stable preset density before creating candidates.
-            if (plant.priority > density) continue;
+            if (densityDivisor > 1
+                && placementHash(plant) % densityDivisor != 0)
+                continue;
 
             const Asset& asset = assets[plant.asset];
-
             double x =
                 data->xmin + plant.east - originX - cameraX;
             double y =
@@ -675,37 +607,11 @@ void collect(
             double width = asset.width * plant.widthScale;
             double height = asset.height * plant.heightScale;
 
-            // Conservative sphere around the trunk-base pivot, suitable
-            // for upright crossed cards and fully tilted billboards.
-            double horizontalExtent = width * std::max(
-                asset.pivotU, 1.0f - asset.pivotU
-            );
-            double verticalExtent = height * std::max(
-                asset.pivotV, 1.0f - asset.pivotV
-            );
-            double radius = std::sqrt(
-                horizontalExtent * horizontalExtent
-                + verticalExtent * verticalExtent
-            );
-
-            // Individual plant culling prevents off-screen plants in a
-            // partially visible cell from consuming the render budget.
-            if (!visibleBox(
-                x - radius, y - radius, z - radius,
-                x + radius, y + radius, z + radius,
-                planes
-            )) {
-                continue;
-            }
-
             double centerY =
                 y + (0.5 - asset.pivotV) * height;
 
             double distanceSquared =
                 x*x + centerY*centerY + z*z;
-
-            if (distanceSquared > maximumDistanceSquared)
-                continue;
 
             PlantCandidate candidate;
             candidate.plant = &plant;
@@ -713,36 +619,19 @@ void collect(
             candidate.y = y;
             candidate.z = z;
             candidate.distance = std::sqrt(distanceSquared);
-            candidate.cameraYaw = cameraYaw;
-            candidate.cameraPitch = cameraPitch;
 
             candidates.push_back(candidate);
         }
     }
 }
 
-// Select the nearest eligible plants and build texture-grouped geometry.
-// The budget now applies globally across all loaded vegetation tiles.
+// Build texture-grouped geometry for every visible plant.
 static void buildSelectedBatches() {
-    std::size_t selectedCount = std::min(
-        candidates.size(),
-        (std::size_t)plantBudget
-    );
+    std::size_t selectedCount = candidates.size();
 
     if (selectedCount == 0) return;
 
-    // If over budget, partition so the first selectedCount entries are
-    // the nearest plants, without sorting every distant candidate.
-    if (selectedCount < candidates.size()) {
-        std::nth_element(
-            candidates.begin(),
-            candidates.begin() + selectedCount,
-            candidates.end(),
-            nearerPlant
-        );
-    }
-
-    // Sort the selected portion for predictable nearest-first processing.
+    // Keep near-first order for stable rendering and diagnostics.
     std::sort(
         candidates.begin(),
         candidates.begin() + selectedCount,
@@ -760,50 +649,25 @@ static void buildSelectedBatches() {
 
         lod = std::max(lod, minimumLOD);
 
-        // Use the facing billboard for steep overhead views.
-        // Remove this block if you prefer to retain upright near cards.
-        double horizontalDistance = std::sqrt(
-            candidate.x * candidate.x
-            + candidate.z * candidate.z
-        );
+        std::size_t firstTexture =
+            plant.asset * TEXTURES_PER_ASSET;
 
-        double cameraHeightAbovePlant = -candidate.y;
+        std::size_t slot = firstTexture + lod * 4;
+        const double cardAngles[4] = {
+            plant.yaw,
+            plant.yaw + 0.7853981634,
+            plant.yaw + 1.5707963268,
+            plant.yaw + 2.3561944902,
+        };
 
-        if (cameraHeightAbovePlant > 0
-            && cameraHeightAbovePlant > horizontalDistance) {
-            lod = 2;
-        }
-
-        std::size_t firstTexture = plant.asset * 5;
-
-        if (lod < 2) {
-            std::size_t slot =
-                firstTexture + (lod == 0 ? 0 : 2);
-
-            double cosine = std::cos(plant.yaw);
-            double sine = std::sin(plant.yaw);
-
+        for (int card = 0; card < billboardCount; ++card) {
             appendCard(
-                batches[slot],
+                batches[slot + card],
                 asset,
                 plant,
                 candidate.x, candidate.y, candidate.z,
-                cosine, sine
-            );
-
-            appendCard(
-                batches[slot + 1],
-                asset,
-                plant,
-                candidate.x, candidate.y, candidate.z,
-                -sine, cosine
-            );
-        } else {
-            appendFacingCard(
-                batches[firstTexture + 4],
-                asset,
-                plant,
-                candidate.x, candidate.y, candidate.z
+                std::cos(cardAngles[card]),
+                std::sin(cardAngles[card])
             );
         }
     }
@@ -848,7 +712,9 @@ void draw() {
         std::vector<BillboardVertex>& batch = batches[i];
         if (batch.empty()) continue;
 
-        GLuint texture = assets[i/5].texture[i%5];
+        GLuint texture =
+            assets[i / TEXTURES_PER_ASSET]
+                .texture[i % TEXTURES_PER_ASSET];
         glBindTexture(GL_TEXTURE_2D, texture);
 
         glVertexPointer(
@@ -873,7 +739,7 @@ void draw() {
 // Resident Data objects are owned and deleted by main.cpp.
 void shutdown() {
     for (std::size_t i = 0; i < assets.size(); ++i)
-        for (int j = 0; j < 5; ++j)
+        for (int j = 0; j < 12; ++j)
             if (assets[i].texture[j])
                 glDeleteTextures(1, &assets[i].texture[j]);
 
@@ -885,4 +751,3 @@ void shutdown() {
 }
 
 } // namespace vegetation
-
