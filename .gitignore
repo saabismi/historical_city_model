@@ -38,3 +38,6 @@ assets/vegetation_assets_new
 Historyviewer/espoo2008*
 espoo2008*
 assets
+Thumbs.db
+Historyviewer/*.layout
+Historyviewer/*.depend
