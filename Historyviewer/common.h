@@ -29,6 +29,9 @@ bool readNumber(std::ifstream& file, unsigned int& number);
 bool fileExists(const std::string& filename);
 bool finiteValue(double value);
 
+// Folder of the running program, without a slash at the end.
+std::string programFolder();
+
 // Turn a relative path from an index file into a Windows filename.
 std::string joinPath(const std::string& folder, std::string relative);
 
@@ -60,8 +63,15 @@ double boxDistanceSquared(
 // current OpenGL context. Everything works without them, only slower.
 void initializeGraphics();
 
-// Choose how textures loaded after this call are stored and filtered.
-void setTextureOptions(bool compress, bool smoothMipmaps);
+// Choose how textures loaded after this call are stored. Each halving makes
+// them half as wide and high.
+void setTextureOptions(int halvings, bool compress);
+
+// Filter of repeating textures, also of those already loaded: 0 simple,
+// 1 smooth between mipmaps, 2 and 3 also sharp at an angle.
+void setTextureFilter(int filter);
+
+void setVerticalSync(bool on);
 bool texturesCompressed();
 
 enum TextureUse {
@@ -71,6 +81,9 @@ enum TextureUse {
 
 // Load an uncompressed 32-bit bottom-origin TGA. Returns 0 on failure.
 GLuint loadTexture(const std::string& filename, TextureUse use);
+
+// Delete a texture and set its number to 0.
+void deleteTexture(GLuint& texture);
 
 // Geometry in graphics memory. Empty when the graphics card has no support
 // for it; the caller then draws from ordinary memory.

@@ -47,6 +47,16 @@ bool finiteValue(double value) {
     return value == value && value > -1e20 && value < 1e20;
 }
 
+std::string programFolder() {
+    char name[MAX_PATH] = "";
+    GetModuleFileNameA(0, name, MAX_PATH - 1);
+    std::string result = name;
+    std::string::size_type separator = result.find_last_of("\\/");
+    return separator == std::string::npos
+        ? "."
+        : result.substr(0, separator);
+}
+
 std::string joinPath(const std::string& folder, std::string relative) {
     std::replace(relative.begin(), relative.end(), '/', '\\');
     return folder + "\\" + relative;
@@ -123,6 +133,8 @@ const GLenum INDEX_BUFFER = 0x8893;  // GL_ELEMENT_ARRAY_BUFFER_ARB
 static const GLenum STATIC_DRAW = 0x88E4;     // GL_STATIC_DRAW_ARB
 static const GLint COMPRESSED_RGB = 0x83F0;   // S3TC DXT1
 static const GLint COMPRESSED_RGBA = 0x83F3;  // S3TC DXT5
+static const GLenum ANISOTROPY = 0x84FE;      // GL_TEXTURE_MAX_ANISOTROPY_EXT
+static const GLenum MAX_ANISOTROPY = 0x84FF;
 
 typedef void (APIENTRY *GenBuffers)(GLsizei, GLuint*);
 typedef void (APIENTRY *DeleteBuffers)(GLsizei, const GLuint*);
@@ -131,15 +143,21 @@ typedef void (APIENTRY *BufferData)(
     GLenum, std::ptrdiff_t, const void*, GLenum
 );
 
+typedef BOOL (APIENTRY *SwapInterval)(int);
+
 static GenBuffers genBuffers = 0;
 static DeleteBuffers deleteBuffers = 0;
 static BindBuffer bindBuffer = 0;
 static BufferData bufferData = 0;
+static SwapInterval swapInterval = 0;
 
 static bool buffersAvailable = false;
 static bool compressionAvailable = false;
 static bool compressTextures = false;
-static bool smoothTextures = true;
+static int textureHalvings = 0;
+static int textureFilter = 1;
+static float maximumAnisotropy = 1;
+static std::vector<GLuint> repeatingTextures;
 static std::size_t totalBufferBytes = 0;
 
 // Compare complete names: one extension name can begin with another.
@@ -173,6 +191,12 @@ void initializeGraphics() {
     compressionAvailable =
         hasExtension("GL_ARB_texture_compression")
         && hasExtension("GL_EXT_texture_compression_s3tc");
+
+    if (hasExtension("GL_EXT_texture_filter_anisotropic"))
+        glGetFloatv(MAX_ANISOTROPY, &maximumAnisotropy);
+
+    // Null when the graphics driver does not have it.
+    swapInterval = (SwapInterval)wglGetProcAddress("wglSwapIntervalEXT");
 }
 
 // ---------------------------------------------------------------------------
@@ -246,16 +270,69 @@ std::size_t bufferBytes() {
 // Textures
 // ---------------------------------------------------------------------------
 
-void setTextureOptions(bool compress, bool smoothMipmaps) {
+void setVerticalSync(bool on) {
+    if (swapInterval)
+        swapInterval(on ? 1 : 0);
+}
+
+void setTextureOptions(int halvings, bool compress) {
+    textureHalvings = halvings;
     compressTextures = compress;
-    smoothTextures = smoothMipmaps;
+}
+
+// Set the filter of the texture that is bound now.
+static void applyTextureFilter() {
+    glTexParameteri(
+        GL_TEXTURE_2D,
+        GL_TEXTURE_MIN_FILTER,
+        textureFilter > 0
+            ? GL_LINEAR_MIPMAP_LINEAR
+            : GL_LINEAR_MIPMAP_NEAREST
+    );
+
+    if (maximumAnisotropy > 1) {
+        float anisotropy = 1;
+        if (textureFilter == 2)
+            anisotropy = std::min(4.0f, maximumAnisotropy);
+        else if (textureFilter > 2)
+            anisotropy = maximumAnisotropy;
+        glTexParameterf(GL_TEXTURE_2D, ANISOTROPY, anisotropy);
+    }
+}
+
+void setTextureFilter(int filter) {
+    if (filter == textureFilter)
+        return;
+
+    textureFilter = filter;
+    for (std::size_t i = 0; i < repeatingTextures.size(); ++i) {
+        glBindTexture(GL_TEXTURE_2D, repeatingTextures[i]);
+        applyTextureFilter();
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
+}
+
+void deleteTexture(GLuint& texture) {
+    if (!texture)
+        return;
+
+    repeatingTextures.erase(
+        std::remove(
+            repeatingTextures.begin(), repeatingTextures.end(), texture
+        ),
+        repeatingTextures.end()
+    );
+    glDeleteTextures(1, &texture);
+    texture = 0;
 }
 
 bool texturesCompressed() {
     return compressTextures && compressionAvailable;
 }
 
-// Halve an RGBA picture by averaging its pixels.
+// Halve an RGBA picture by averaging its pixels. Colours are weighted by
+// opacity, so that the hidden colour of transparent pixels does not show at
+// the edges of leaves.
 static std::vector<unsigned char> halvePicture(
     const std::vector<unsigned char>& source,
     unsigned int width,
@@ -275,13 +352,26 @@ static std::vector<unsigned char> halvePicture(
             const std::size_t left = x * 2;
             const std::size_t right = width > 1 ? left + 1 : left;
 
-            for (int c = 0; c < 4; ++c) {
-                unsigned int sum = source[(top + left) * 4 + c]
-                    + source[(top + right) * 4 + c]
-                    + source[(bottom + left) * 4 + c]
-                    + source[(bottom + right) * 4 + c];
-                result[((std::size_t)y * newWidth + x) * 4 + c] =
-                    (unsigned char)((sum + 2) / 4);
+            const unsigned char* pixels[4] = {
+                &source[(top + left) * 4],
+                &source[(top + right) * 4],
+                &source[(bottom + left) * 4],
+                &source[(bottom + right) * 4]
+            };
+            unsigned char* target =
+                &result[((std::size_t)y * newWidth + x) * 4];
+
+            unsigned int alpha = 0;
+            for (int k = 0; k < 4; ++k)
+                alpha += pixels[k][3];
+            target[3] = (unsigned char)((alpha + 2) / 4);
+
+            for (int c = 0; c < 3; ++c) {
+                unsigned int sum = 0;
+                for (int k = 0; k < 4; ++k)
+                    sum += pixels[k][c] * (alpha ? pixels[k][3] : 1);
+                unsigned int weight = alpha ? alpha : 4;
+                target[c] = (unsigned char)((sum + weight / 2) / weight);
             }
         }
     }
@@ -326,8 +416,11 @@ GLuint loadTexture(const std::string& filename, TextureUse use) {
     }
 
     // Sizes that are not powers of two work only on newer graphics cards.
-    // A picture too large for the graphics card is made smaller.
-    while (width > (unsigned int)supportedSize
+    // The picture is made smaller if the settings ask for it or if it is too
+    // large for the graphics card.
+    int halvings = std::min(width, height) > 32 ? textureHalvings : 0;
+    while (halvings-- > 0
+           || width > (unsigned int)supportedSize
            || height > (unsigned int)supportedSize) {
         pixels = halvePicture(pixels, width, height);
         width = std::max(1u, width / 2);
@@ -350,13 +443,10 @@ GLuint loadTexture(const std::string& filename, TextureUse use) {
     // Plants have ready-made pictures for each distance. Mipmaps would only
     // blur their leaves.
     const bool mipmaps = use == TEXTURE_REPEATING;
-    GLint filter = GL_LINEAR;
-    if (mipmaps) {
-        filter = smoothTextures
-            ? GL_LINEAR_MIPMAP_LINEAR
-            : GL_LINEAR_MIPMAP_NEAREST;
-    }
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+    if (mipmaps)
+        applyTextureFilter();
+    else
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 
     GLint format = GL_RGBA;
     if (texturesCompressed())
@@ -385,6 +475,8 @@ GLuint loadTexture(const std::string& filename, TextureUse use) {
         return 0;
     }
 
+    if (mipmaps)
+        repeatingTextures.push_back(texture);
     return texture;
 }
 

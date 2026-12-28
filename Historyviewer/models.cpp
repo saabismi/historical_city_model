@@ -51,6 +51,7 @@ Layer::Layer(const Format& layerFormat)
       format(layerFormat),
       maximumDistance(1200),
       currentMaterial(UNKNOWN_MATERIAL),
+      brightness(1),
       failedLoads(0) {}
 
 bool Layer::initialize(const std::string& folder, std::string& error) {
@@ -162,10 +163,8 @@ std::string Layer::filenameForTerrain(
 }
 
 void Layer::shutdown() {
-    for (std::size_t i = 0; i < textures.size(); ++i) {
-        if (textures[i])
-            glDeleteTextures(1, &textures[i]);
-    }
+    for (std::size_t i = 0; i < textures.size(); ++i)
+        deleteTexture(textures[i]);
 
     textures.clear();
     tileFiles.clear();
@@ -336,7 +335,7 @@ void Layer::setMaximumDistance(double distance) {
     maximumDistance = std::max(1.0, distance);
 }
 
-void Layer::begin(bool wireframe) {
+void Layer::begin(bool wireframe, bool lighting) {
     drawnItems = 0;
     drawnTriangles = 0;
     currentMaterial = UNKNOWN_MATERIAL;
@@ -353,7 +352,12 @@ void Layer::begin(bool wireframe) {
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
 
-    glEnable(GL_LIGHTING);
+    // Without lighting the colours are a little darker, as in the shade.
+    brightness = lighting ? 1.0f : 0.8f;
+    if (lighting)
+        glEnable(GL_LIGHTING);
+    else
+        glDisable(GL_LIGHTING);
     glEnable(GL_LIGHT0);
     glEnable(GL_NORMALIZE);
     glEnable(GL_COLOR_MATERIAL);
@@ -382,11 +386,13 @@ void Layer::useMaterial(unsigned int material) {
 
     if (material == NO_MATERIAL) {
         glDisable(GL_TEXTURE_2D);
-        glColor3f(0.45f, 0.43f, 0.40f);
+        glColor3f(
+            0.45f * brightness, 0.43f * brightness, 0.40f * brightness
+        );
     } else {
         glEnable(GL_TEXTURE_2D);
         glBindTexture(GL_TEXTURE_2D, textures[material]);
-        glColor3f(1, 1, 1);
+        glColor3f(brightness, brightness, brightness);
     }
 
     currentMaterial = material;

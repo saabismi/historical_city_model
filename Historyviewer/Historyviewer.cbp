@@ -38,6 +38,7 @@
 			<Add library="user32" />
 			<Add library="kernel32" />
 			<Add library="opengl32" />
+			<Add library="winmm" />
 		</Linker>
 		<Unit filename="common.cpp" />
 		<Unit filename="common.h" />
@@ -47,6 +48,8 @@
 		</Unit>
 		<Unit filename="models.cpp" />
 		<Unit filename="models.h" />
+		<Unit filename="settings.cpp" />
+		<Unit filename="settings.h" />
 		<Unit filename="vegetation.cpp" />
 		<Unit filename="vegetation.h" />
 		<Extensions>

@@ -105,6 +105,10 @@ alternative in the future:
 Historyviewer is a C++ OpenGL viewer intended to run also on old hardware (xp era) and windows xp
 before running or compiling the viewer, you should run `prepare_terrain_parallel.py` (step 6 above) to preprocess the terrain to a better and lighter format.
 
+The viewer finds the generated data folders by itself. It looks next to the terrain folder given as an argument, in the current folder, next to the program and in the three folders above it. A folder with another name also works, if it holds the right index file (for example `terrain_index.txt`).
+
+The start window has five graphics presets, from Very low to Ultra. Esc opens all graphics settings in the viewer. They are saved in `Historyviewer.ini` next to the program, or in the application data folder if the program's own folder is write protected. Delete the file to start over.
+
 ### How to build
 - Set up code::blocks 10.05 (for maximum ensurement that no modern libraries etc are used accidentally)
 - create win32 gui app (frame based)
@@ -113,6 +117,6 @@ before running or compiling the viewer, you should run `prepare_terrain_parallel
 - go to release -> compiler settings -> compiler flags and make sure "optimize even more (for speed) [-O2]" is checked
 - select the project name in the project build options window
 - go to linker settings
--	to "link libraries" add "gdi32" "user32" and "opengl32" if they are not present already
+-	to "link libraries" add "gdi32" "user32" "opengl32" and "winmm" if they are not present already
 
 After that, you should be able to build and run the program! (given that you have all the correct files and city model data in the correct folder specified in `main.cpp`. After the 2008 model can be generated with ease, I can concentrate more on making a 1960s city model.
