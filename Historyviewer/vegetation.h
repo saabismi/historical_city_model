@@ -1,11 +1,11 @@
 #ifndef VEGETATION_H_INCLUDED
 #define VEGETATION_H_INCLUDED
 
+#include "common.h"
+
+#include <cstddef>
 #include <string>
 #include <vector>
-#include <cstddef>
-
-using namespace std;
 
 namespace vegetation {
 
@@ -33,11 +33,31 @@ struct Cell {
     double zmin, zmax;
 };
 
+// Plants of one asset that lie next to each other in graphics memory.
+struct PlantRun {
+    unsigned int asset;
+    unsigned int first;
+    unsigned int count;
+};
+
 // Resident placement data for one tile.
 struct Data {
     double xmin;             // Absolute tile easting origin.
     double ymax;             // Absolute tile northing origin.
     std::vector<Cell> cells; // Occupied viewer cells.
+    Cell bounds;             // Bounds of all cells, without plants.
+
+    // Copy in graphics memory, made when the tile is first drawn far away
+    // and again when the card or density setting changes.
+    common::Buffer buffer;
+    std::vector<PlantRun> runs;
+    std::vector<unsigned int> counts; // Shown plants of each asset.
+    unsigned int bufferPlants;
+    int bufferCards;
+    int bufferDensity;
+
+    Data();
+    ~Data();
 
     std::size_t bytes() const; // Approximate resident CPU storage.
 };
@@ -69,22 +89,16 @@ void setRenderSettings(
     int densityDivisor
 );
 
+// Largest amount of graphics memory used for plants.
+void setBufferLimit(std::size_t bytes);
+
 // Begin one frame's vegetation collection.
 void beginFrame();
 
-// Collect billboard vertices from a terrain tile already deemed visible.
-// Camera and origin use your existing viewer coordinate system.
-void collect(
-    const Data* data,
-    double cameraX, double cameraY, double cameraZ,
-    double originX, double originY, double originZ,
-    const double planes[6][4],
-    double cameraYaw,
-    double cameraPitch
-);
+// Collect the visible plants of one tile.
+void collect(Data* data, const common::View& view);
 
-
-// Draw texture-grouped billboard batches and restore OpenGL state.
+// Draw the collected plants and restore OpenGL state.
 void draw();
 
 // Delete shared OpenGL textures. Call before destroying the context.
