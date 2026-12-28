@@ -53,6 +53,7 @@ static std::vector<BufferedTile> bufferedTiles;
 
 static int minimumLOD = 0;          // Low preset can omit near detail.
 static int billboardCount = 3;      // Low uses 2, Medium 3, High 4.
+static double maximumDistance = 1200; // Farthest plants, in metres.
 static int densityDivisor = 1;      // Render one of every N placements.
 static std::size_t bufferLimit = 0; // Graphics memory for plants, in bytes.
 static std::size_t bufferTotal = 0; // In use at the moment.
@@ -376,28 +377,16 @@ Data* load(const std::string& filename, bool (*cancelled)()) {
 }
 
 
-// Choose practical starting settings; these are not hardware benchmarks.
-void setPreset(int preset) {
-    if (preset == 0) {
-        minimumLOD = 1;
-        billboardCount = 2;
-    } else if (preset == 1) {
-        minimumLOD = 0;
-        billboardCount = 3;
-    } else {
-        minimumLOD = 0;
-        billboardCount = 4;
-    }
-}
-
-void setBillboardCount(int count) {
-    billboardCount = std::max(2, std::min(4, count));
-}
-
-void setRenderSettings(int lod, int cards, int density) {
+void setRenderSettings(
+    int lod,
+    int cards,
+    int density,
+    double distance
+) {
     minimumLOD = std::max(0, std::min(2, lod));
-    billboardCount = std::max(2, std::min(4, cards));
+    billboardCount = std::max(1, std::min(4, cards));
     densityDivisor = std::max(1, std::min(16, density));
+    maximumDistance = distance;
 }
 
 void setBufferLimit(std::size_t bytes) {
@@ -498,7 +487,8 @@ static bool prepareBuffer(Data& data) {
         return true;
     }
 
-    if (!buffersSupported())
+    // A single card turns to the camera, so it cannot be prepared.
+    if (!buffersSupported() || billboardCount == 1)
         return false;
 
     if (!data.buffer.empty()) {
@@ -611,8 +601,11 @@ void collect(Data* data, const View& view) {
     double minimum[3], maximum[3];
     relativeBounds(data->bounds, view, minimum, maximum);
 
-    if (!visibleBox(minimum, maximum, view.planes))
+    const double rangeSquared = maximumDistance * maximumDistance;
+    if (!visibleBox(minimum, maximum, view.planes)
+        || boxDistanceSquared(minimum, maximum) > rangeSquared) {
         return;
+    }
 
     const double x = data->xmin - view.easting;
     const double z = view.northing - data->ymax;
@@ -638,8 +631,10 @@ void collect(Data* data, const View& view) {
         const Cell& cell = data->cells[i];
         relativeBounds(cell, view, minimum, maximum);
 
-        if (!visibleBox(minimum, maximum, view.planes))
+        if (!visibleBox(minimum, maximum, view.planes)
+            || boxDistanceSquared(minimum, maximum) > rangeSquared) {
             continue;
+        }
 
         for (std::size_t j = 0; j < cell.plants.size(); ++j) {
             const Plant& plant = cell.plants[j];
@@ -667,6 +662,14 @@ void collect(Data* data, const View& view) {
                 plant.asset * TEXTURES_PER_ASSET + lod * 4;
             double directions[4][2];
             cardDirections(plant, directions);
+
+            if (billboardCount == 1) {
+                double length = std::max(
+                    0.01, std::sqrt(plantX * plantX + plantZ * plantZ)
+                );
+                directions[0][0] = -plantZ / length;
+                directions[0][1] = plantX / length;
+            }
 
             for (int card = 0; card < billboardCount; ++card) {
                 std::vector<BillboardVertex>& batch = batches[slot + card];
@@ -773,8 +776,7 @@ void draw() {
 void shutdown() {
     for (std::size_t i = 0; i < assets.size(); ++i)
         for (int j = 0; j < 12; ++j)
-            if (assets[i].texture[j])
-                glDeleteTextures(1, &assets[i].texture[j]);
+            deleteTexture(assets[i].texture[j]);
 
     bufferedTiles.clear();
 

@@ -86,7 +86,7 @@ public:
 
     // Draw the visible tiles of one frame: begin, render each tile, end.
     // The modelview matrix must hold only the camera rotation.
-    void begin(bool wireframe);
+    void begin(bool wireframe, bool lighting);
     void render(const Data* data, const common::View& view);
     void end();
 
@@ -112,6 +112,7 @@ private:
 
     double maximumDistance;
     unsigned int currentMaterial;
+    float brightness;
     volatile LONG failedLoads;
 };
 

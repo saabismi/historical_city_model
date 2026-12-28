@@ -1,5 +1,6 @@
 #include "common.h"
 #include "models.h"
+#include "settings.h"
 #include "vegetation.h"
 
 #include <algorithm>
@@ -11,25 +12,20 @@
 #include <string>
 #include <vector>
 
+#include <mmsystem.h>
+
 using namespace std;
 using common::readBytes;
 using common::readLine;
 
-// Existing terrain location:
+// Names of the generated data folders. The viewer looks for them in several
+// places, see findDataFolder().
 const string tilesLocation = "espoo2008_terrain_quick";
-
-// Generated land-cover package containing vegetation and ground materials.
-const string vegetationLocation = "espoo2008_landcover_viewer";
-
-// NEW: folder containing building_index.txt, building_materials.txt,
-// textures/, and tiles/. Change this name to match your actual output folder.
 const string buildingsLocation = "espoo2008_buildings_all";
-
-// Location of the generated roads (includes textures)
 const string roadsLocation = "espoo2008_roads";
 
-// Location of the terrain/landcover texture
-const string groundLocation = "espoo2008_landcover_viewer";
+// Contains both the vegetation and the ground materials.
+const string landcoverLocation = "espoo2008_landcover_viewer";
 
 const double PI = 3.14159265358979323846;
 
@@ -240,6 +236,8 @@ bool helpVisible = true;
 bool wireframe = false;
 bool orbitMode = true;
 bool settingsVisible = false;
+bool fullScreen = false;
+int screenMode = 0; // Full screen mode in use, not the one in the menu.
 int selectedSetting = 0;
 
 bool leftDragging = false;
@@ -265,70 +263,13 @@ double originX = 0;
 double originY = 0;
 double originZ = 0;
 
-// Streaming defaults. The graphics presets below retain your actual
-// configured values.
+// Streaming, set from the graphics settings.
 double loadRadius = 650;
 double unloadRadius = 850;
 double farPlane = 2000;
 size_t memoryBudget = 96 * 1024 * 1024;
 int lodBias = 1;
 double cacheFullDistance = 1e100; // Farthest distance the cache has room for.
-
-struct ViewerSettings {
-    double viewDistance;
-    double loadDistance;
-    double unloadDistance;
-    int cacheMegabytes;
-    int terrainDetail;
-    int vegetationCards;
-    int vegetationLodFloor;
-    int vegetationDensity;
-    int fog;
-    int sky;
-};
-
-ViewerSettings viewerSettings = {
-    1200, 1500, 1800, 96, 1, 3, 0, 1, 1, 1
-};
-
-struct SettingsItem {
-    const char* label;
-    int kind;
-    double minimum;
-    double maximum;
-    double step;
-};
-
-enum {
-    SETTING_VIEW_DISTANCE,
-    SETTING_LOAD_DISTANCE,
-    SETTING_UNLOAD_DISTANCE,
-    SETTING_CACHE,
-    SETTING_TERRAIN_DETAIL,
-    SETTING_VEGETATION_CARDS,
-    SETTING_VEGETATION_LOD,
-    SETTING_VEGETATION_DENSITY,
-    SETTING_FOG,
-    SETTING_SKY,
-    SETTING_EXIT
-};
-
-const SettingsItem settingsItems[] = {
-    {"View distance", SETTING_VIEW_DISTANCE, 400, 20000, 200},
-    {"Load radius", SETTING_LOAD_DISTANCE, 400, 20000, 200},
-    {"Unload radius", SETTING_UNLOAD_DISTANCE, 600, 25000, 200},
-    {"Cache (MB)", SETTING_CACHE, 32, 512, 16},
-    {"Terrain detail", SETTING_TERRAIN_DETAIL, 0, 3, 1},
-    {"Vegetation cards", SETTING_VEGETATION_CARDS, 2, 4, 1},
-    {"Vegetation LOD floor", SETTING_VEGETATION_LOD, 0, 2, 1},
-    {"Vegetation density (1/N)", SETTING_VEGETATION_DENSITY, 1, 16, 1},
-    {"Fog", SETTING_FOG, 0, 1, 1},
-    {"Sky", SETTING_SKY, 0, 1, 1},
-    {"Exit to Windows", SETTING_EXIT, 0, 0, 0}
-};
-
-const int settingsItemCount =
-    (int)(sizeof(settingsItems) / sizeof(settingsItems[0]));
 
 // Terrain frame statistics.
 int drawnTiles = 0;
@@ -408,10 +349,8 @@ bool initializeGroundIndex(const std::string& folder) {
 }
 
 void shutdownGround() {
-    for (size_t i = 0; i < groundMaterials.size(); ++i) {
-        if (groundMaterials[i].texture)
-            glDeleteTextures(1, &groundMaterials[i].texture);
-    }
+    for (size_t i = 0; i < groundMaterials.size(); ++i)
+        common::deleteTexture(groundMaterials[i].texture);
     groundMaterials.clear();
     groundFiles.clear();
     groundEnabled = false;
@@ -1333,131 +1272,59 @@ bool visible(const Tile& tile) {
     return common::visibleBox(minimum, maximum, planes);
 }
 
+// Take the graphics settings into use. Everything that can change while the
+// viewer runs is here.
 void applyViewerSettings() {
-    viewerSettings.loadDistance = std::max(
-        viewerSettings.loadDistance,
-        viewerSettings.viewDistance
-    );
-    viewerSettings.unloadDistance = std::max(
-        viewerSettings.unloadDistance,
-        viewerSettings.loadDistance + 100.0
-    );
+    const int* value = settings::values;
 
-    loadRadius = viewerSettings.loadDistance;
-    unloadRadius = viewerSettings.unloadDistance;
-    farPlane = viewerSettings.viewDistance;
-    memoryBudget =
-        (size_t)viewerSettings.cacheMegabytes * 1024 * 1024;
-    lodBias = viewerSettings.terrainDetail;
+    loadRadius = value[settings::LOAD_DISTANCE];
+    unloadRadius = value[settings::UNLOAD_DISTANCE];
+    farPlane = value[settings::VIEW_DISTANCE];
+    memoryBudget = (size_t)value[settings::CACHE] * 1024 * 1024;
+    lodBias = value[settings::TERRAIN_DETAIL];
 
-    buildings.setMaximumDistance(viewerSettings.viewDistance);
-    roads.setMaximumDistance(viewerSettings.viewDistance);
+    buildings.setMaximumDistance(
+        farPlane * value[settings::BUILDING_DISTANCE] / 100
+    );
+    roads.setMaximumDistance(
+        farPlane * value[settings::ROAD_DISTANCE] / 100
+    );
     vegetation::setRenderSettings(
-        viewerSettings.vegetationLodFloor,
-        viewerSettings.vegetationCards,
-        viewerSettings.vegetationDensity
+        value[settings::PLANT_LOD],
+        value[settings::PLANT_CARDS],
+        value[settings::PLANT_DENSITY],
+        farPlane * value[settings::PLANT_DISTANCE] / 100
     );
     vegetation::setBufferLimit(memoryBudget / 4);
-}
 
-void setInitialViewerSettings(int preset) {
-    viewerSettings.viewDistance = farPlane;
-    viewerSettings.loadDistance = loadRadius;
-    viewerSettings.unloadDistance = unloadRadius;
-    viewerSettings.cacheMegabytes =
-        (int)(memoryBudget / (1024 * 1024));
-    viewerSettings.terrainDetail = lodBias;
-    viewerSettings.vegetationCards = preset == 0 ? 2 : preset == 1 ? 3 : 4;
-    viewerSettings.vegetationLodFloor = preset == 0 ? 1 : 0;
-    viewerSettings.vegetationDensity = preset == 0 ? 4 : preset == 1 ? 3 : 2;
-}
+    common::setTextureFilter(value[settings::TEXTURE_FILTER]);
+    common::setVerticalSync(value[settings::VERTICAL_SYNC] != 0);
 
-double settingValue(int index) {
-    switch (settingsItems[index].kind) {
-    case SETTING_VIEW_DISTANCE: return viewerSettings.viewDistance;
-    case SETTING_LOAD_DISTANCE: return viewerSettings.loadDistance;
-    case SETTING_UNLOAD_DISTANCE: return viewerSettings.unloadDistance;
-    case SETTING_CACHE: return viewerSettings.cacheMegabytes;
-    case SETTING_TERRAIN_DETAIL: return viewerSettings.terrainDetail;
-    case SETTING_VEGETATION_CARDS: return viewerSettings.vegetationCards;
-    case SETTING_VEGETATION_LOD: return viewerSettings.vegetationLodFloor;
-    case SETTING_VEGETATION_DENSITY: return viewerSettings.vegetationDensity;
-    case SETTING_FOG: return viewerSettings.fog;
-    case SETTING_SKY: return viewerSettings.sky;
-    default: return 0;
+    if (loaderThread) {
+        SetThreadPriority(
+            loaderThread,
+            value[settings::LOADING]
+                ? THREAD_PRIORITY_NORMAL
+                : THREAD_PRIORITY_LOWEST
+        );
     }
 }
 
 void changeSetting(int direction) {
-    if (selectedSetting < 0 || selectedSetting >= settingsItemCount)
-        return;
-
-    const SettingsItem& item = settingsItems[selectedSetting];
-    if (item.kind == SETTING_EXIT) {
-        if (direction > 0) running = false;
+    if (selectedSetting == settings::EXIT) {
+        if (direction > 0)
+            running = false;
         return;
     }
 
-    double value = settingValue(selectedSetting)
-        + direction * item.step;
-    value = std::max(item.minimum, std::min(item.maximum, value));
-
-    switch (item.kind) {
-    case SETTING_VIEW_DISTANCE:
-        viewerSettings.viewDistance = value;
-        break;
-    case SETTING_LOAD_DISTANCE:
-        viewerSettings.loadDistance = value;
-        break;
-    case SETTING_UNLOAD_DISTANCE:
-        viewerSettings.unloadDistance = value;
-        break;
-    case SETTING_CACHE:
-        viewerSettings.cacheMegabytes = (int)value;
-        break;
-    case SETTING_TERRAIN_DETAIL:
-        viewerSettings.terrainDetail = (int)value;
-        break;
-    case SETTING_VEGETATION_CARDS:
-        viewerSettings.vegetationCards = (int)value;
-        break;
-    case SETTING_VEGETATION_LOD:
-        viewerSettings.vegetationLodFloor = (int)value;
-        break;
-    case SETTING_VEGETATION_DENSITY:
-        viewerSettings.vegetationDensity = (int)value;
-        break;
-    case SETTING_FOG:
-        viewerSettings.fog = (int)value;
-        break;
-    case SETTING_SKY:
-        viewerSettings.sky = (int)value;
-        break;
-    }
-
+    settings::change(selectedSetting, direction);
     applyViewerSettings();
 }
 
-void formatSettingValue(int index, char* output, size_t capacity) {
-    if (settingsItems[index].kind == SETTING_EXIT) {
-        std::sprintf(output, "button");
-        return;
-    }
-
-    double value = settingValue(index);
-    if (settingsItems[index].kind == SETTING_FOG
-        || settingsItems[index].kind == SETTING_SKY) {
-        std::sprintf(output, "%s", value ? "on" : "off");
-    } else if (settingsItems[index].kind == SETTING_CACHE
-        || settingsItems[index].kind == SETTING_TERRAIN_DETAIL
-        || settingsItems[index].kind == SETTING_VEGETATION_CARDS
-        || settingsItems[index].kind == SETTING_VEGETATION_LOD
-        || settingsItems[index].kind == SETTING_VEGETATION_DENSITY) {
-        std::sprintf(output, "%d", (int)value);
-    } else {
-        std::sprintf(output, "%.0f m", value);
-    }
-    (void)capacity;
+void closeSettingsMenu() {
+    settingsVisible = false;
+    selectedSetting = 0;
+    settings::save();
 }
 
 // ---------------------------------------------------------------------------
@@ -1582,7 +1449,7 @@ void drawOverlay() {
     std::sprintf(
         line,
         "Ground textures: %s",
-        groundEnabled ? "on" : "off"
+        groundEnabled && settings::values[settings::GROUND] ? "on" : "off"
     );
     lines.push_back(line);
 
@@ -1619,6 +1486,46 @@ void drawOverlay() {
     glMatrixMode(GL_MODELVIEW);
 }
 
+// Place of the settings menu. A low window shows only a part of the rows,
+// around the selected one.
+struct MenuLayout {
+    int left, top, width;
+    int rowHeight;
+    int firstRow, rowCount;
+    int firstBaseline; // Text position of the first shown row.
+};
+
+MenuLayout menuLayout() {
+    MenuLayout menu;
+    menu.width = 590;
+    menu.rowHeight = 22;
+    menu.rowCount = std::max(1, std::min(
+        (int)settings::COUNT, (viewportHeight - 40 - 80) / menu.rowHeight
+    ));
+    menu.firstRow = std::max(0, std::min(
+        settings::COUNT - menu.rowCount,
+        selectedSetting - menu.rowCount / 2
+    ));
+    menu.left = std::max(20, (viewportWidth - menu.width) / 2);
+    menu.top = std::max(
+        20, (viewportHeight - 80 - menu.rowCount * menu.rowHeight) / 2
+    );
+    menu.firstBaseline = menu.top + 80;
+    return menu;
+}
+
+// Setting under a point of the window, or -1.
+int settingAt(int x, int y) {
+    const MenuLayout menu = menuLayout();
+    const int offset = y - (menu.firstBaseline - 16);
+
+    if (x < menu.left || x > menu.left + menu.width || offset < 0
+        || offset >= menu.rowCount * menu.rowHeight) {
+        return -1;
+    }
+    return menu.firstRow + offset / menu.rowHeight;
+}
+
 void drawSettingsMenu() {
     if (!settingsVisible) return;
 
@@ -1637,13 +1544,11 @@ void drawSettingsMenu() {
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
-    const int left = std::max(20, viewportWidth / 2 - 295);
-    const int top = std::max(20, viewportHeight / 2 - 250);
-    const int width = 590;
-    const int rowHeight = 38;
-
-    const int bottom =
-        top + 60 + settingsItemCount * rowHeight;
+    const MenuLayout menu = menuLayout();
+    const int left = menu.left;
+    const int top = menu.top;
+    const int width = menu.width;
+    const int bottom = top + 80 + menu.rowCount * menu.rowHeight;
 
     glColor4f(0.16f, 0.16f, 0.16f, 1.0f);
     glBegin(GL_QUADS);
@@ -1669,20 +1574,20 @@ void drawSettingsMenu() {
         "Up/Down select  Left/Right change  Enter activate  Esc close"
     );
 
-    for (int i = 0; i < settingsItemCount; ++i) {
-        int y = top + 68 + i * rowHeight;
-        bool selected = i == selectedSetting;
+    for (int row = 0; row < menu.rowCount; ++row) {
+        const int i = menu.firstRow + row;
+        const std::string line =
+            settings::label(i) + std::string(": ") + settings::valueText(i);
 
-        char value[32];
-        char line[128];
-        formatSettingValue(i, value, sizeof(value));
-        std::sprintf(line, "%s: %s", settingsItems[i].label, value);
-        glColor3f(
-            selected ? 1.0f : 1.0f,
-            selected ? 0.85f : 1.0f,
-            selected ? 0.0f : 1.0f
+        if (i == selectedSetting)
+            glColor3f(1.0f, 0.85f, 0.0f);
+        else
+            glColor3f(1.0f, 1.0f, 1.0f);
+        text(
+            left + 28,
+            menu.firstBaseline + row * menu.rowHeight,
+            line.c_str()
         );
-        text(left + 28, y, line);
     }
 
     glDisable(GL_BLEND);
@@ -1702,7 +1607,7 @@ void drawSettingsMenu() {
 const GLfloat BACKGROUND[4] = { 0.25f, 0.32f, 0.40f, 1 };
 
 void useFog(bool on) {
-    if (!on || !viewerSettings.fog) {
+    if (!on || !settings::values[settings::FOG]) {
         glDisable(GL_FOG);
         return;
     }
@@ -1750,6 +1655,10 @@ void drawSky() {
 
     glEnable(GL_CULL_FACE);
     glEnable(GL_DEPTH_TEST);
+}
+
+void plainGroundColour(float brightness) {
+    glColor3f(0.65f * brightness, 0.67f * brightness, 0.61f * brightness);
 }
 
 // Draw count indices of the terrain mesh, starting from the given one.
@@ -1813,7 +1722,7 @@ void render() {
     glLoadMatrixd(rotation);
     extractFrustum();
 
-    if (viewerSettings.sky)
+    if (settings::values[settings::SKY])
         drawSky();
     useFog(true);
 
@@ -1833,16 +1742,20 @@ void render() {
         GL_LIGHT_MODEL_AMBIENT, ambient
     );
 
+    // Without lighting the colours are a little darker, as in the shade.
+    const bool lighting = settings::values[settings::LIGHTING] != 0;
+    const bool groundTextures = settings::values[settings::GROUND] != 0;
+    const float brightness = lighting ? 1.0f : 0.8f;
+
     glEnable(GL_LIGHT0);
-    glEnable(GL_LIGHTING);
+    if (lighting)
+        glEnable(GL_LIGHTING);
     glEnable(GL_COLOR_MATERIAL);
 
     glColorMaterial(
         GL_FRONT_AND_BACK,
         GL_AMBIENT_AND_DIFFUSE
     );
-
-    glColor3f(0.65f, 0.67f, 0.61f);
 
     glPolygonMode(
         GL_FRONT_AND_BACK,
@@ -1891,26 +1804,29 @@ void render() {
         glVertexPointer(3, GL_FLOAT, sizeof(Vertex), start);
         glNormalPointer(GL_FLOAT, sizeof(Vertex), start + 12);
 
-        for (size_t j = 0; j < mesh.materialGroups.size(); ++j) {
+        const size_t groupCount =
+            groundTextures ? mesh.materialGroups.size() : 0;
+
+        for (size_t j = 0; j < groupCount; ++j) {
             const Mesh::MaterialGroup& group = mesh.materialGroups[j];
 
             if (group.material == NO_GROUND_TEXTURE) {
                 glDisable(GL_TEXTURE_2D);
-                glColor3f(0.65f, 0.67f, 0.61f);
+                plainGroundColour(brightness);
             } else {
                 glEnable(GL_TEXTURE_2D);
                 glBindTexture(
                     GL_TEXTURE_2D,
                     groundMaterials[group.material].texture
                 );
-                glColor3f(1.0f, 1.0f, 1.0f);
+                glColor3f(brightness, brightness, brightness);
             }
             drawTerrain(mesh, group.first, group.count);
         }
 
-        if (mesh.materialGroups.empty()) {
+        if (groupCount == 0) {
             glDisable(GL_TEXTURE_2D);
-            glColor3f(0.65f, 0.67f, 0.61f);
+            plainGroundColour(brightness);
             drawTerrain(mesh, 0, mesh.indexCount);
         }
 
@@ -1941,7 +1857,7 @@ void render() {
     // Roads, buildings and plants have bounds of their own, which may reach
     // outside their terrain tile. Tiles whose ground is not in view are
     // therefore not skipped here.
-    roads.begin(wireframe);
+    roads.begin(wireframe, lighting);
     for (size_t i = 0; i < tiles.size(); ++i) {
         if (tileReady(tiles[i]))
             roads.render(tiles[i].roadsData, view);
@@ -1949,7 +1865,7 @@ void render() {
     roads.end();
 
     // Opaque buildings must be drawn before alpha-tested plants.
-    buildings.begin(wireframe);
+    buildings.begin(wireframe, lighting);
     for (size_t i = 0; i < tiles.size(); ++i) {
         if (tileReady(tiles[i]))
             buildings.render(tiles[i].structures, view);
@@ -2000,6 +1916,24 @@ void render() {
 // Windows input
 // ---------------------------------------------------------------------------
 
+// Switch between the chosen full screen mode and the desktop's own mode.
+bool useScreenMode(bool chosen) {
+    if (!chosen)
+        return ChangeDisplaySettingsA(0, 0) == DISP_CHANGE_SUCCESSFUL;
+
+    const settings::DisplayMode& mode =
+        settings::displayModes()[screenMode];
+    DEVMODEA device;
+    ZeroMemory(&device, sizeof(device));
+    device.dmSize = sizeof(device);
+    device.dmPelsWidth = mode.width;
+    device.dmPelsHeight = mode.height;
+    device.dmBitsPerPel = mode.bits;
+    device.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL;
+    return ChangeDisplaySettingsA(&device, CDS_FULLSCREEN)
+        == DISP_CHANGE_SUCCESSFUL;
+}
+
 LRESULT CALLBACK windowProc(
     HWND hwnd,
     UINT message,
@@ -2018,6 +1952,19 @@ LRESULT CALLBACK windowProc(
             std::max(1, (int)HIWORD(lParam));
         return 0;
 
+    case WM_ACTIVATEAPP:
+        // Give the screen back while another program is in use.
+        if (fullScreen) {
+            if (wParam) {
+                useScreenMode(true);
+                ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd, SW_MINIMIZE);
+                useScreenMode(false);
+            }
+        }
+        return 0;
+
     case WM_KILLFOCUS:
         for (int i = 0; i < 256; ++i)
             keys[i] = false;
@@ -2029,29 +1976,23 @@ LRESULT CALLBACK windowProc(
 
     case WM_KEYDOWN:
         if (settingsVisible) {
-            if (!(lParam & (1L << 30))) {
-                if (wParam == VK_ESCAPE) {
-                    settingsVisible = false;
-                    selectedSetting = 0;
-                } else if (wParam == VK_UP) {
-                    selectedSetting =
-                        (selectedSetting + settingsItemCount - 1)
-                        % settingsItemCount;
-                } else if (wParam == VK_DOWN) {
-                    selectedSetting =
-                        (selectedSetting + 1) % settingsItemCount;
-                } else if (wParam == VK_LEFT) {
-                    changeSetting(-1);
-                } else if (wParam == VK_RIGHT) {
+            const bool repeated = (lParam & (1L << 30)) != 0;
+
+            if (wParam == VK_UP) {
+                selectedSetting =
+                    (selectedSetting + settings::COUNT - 1)
+                    % settings::COUNT;
+            } else if (wParam == VK_DOWN) {
+                selectedSetting = (selectedSetting + 1) % settings::COUNT;
+            } else if (wParam == VK_LEFT) {
+                changeSetting(-1);
+            } else if (wParam == VK_RIGHT) {
+                if (selectedSetting != settings::EXIT)
                     changeSetting(1);
-                } else if (wParam == VK_RETURN) {
-                    if (settingsItems[selectedSetting].kind
-                        == SETTING_EXIT) {
-                        running = false;
-                    } else {
-                        changeSetting(1);
-                    }
-                }
+            } else if (wParam == VK_RETURN && !repeated) {
+                changeSetting(1);
+            } else if (wParam == VK_ESCAPE && !repeated) {
+                closeSettingsMenu();
             }
             return 0;
         }
@@ -2104,26 +2045,18 @@ LRESULT CALLBACK windowProc(
         return 0;
 
     case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
         if (settingsVisible) {
-            int x = (short)LOWORD(lParam);
-            int y = (short)HIWORD(lParam);
-            int left = std::max(20, viewportWidth / 2 - 295);
-            int top = std::max(20, viewportHeight / 2 - 250);
-            int row =
-                (y - (top + 46)) / 38;
-
-            if (x >= left + 16 && x <= left + 504
-                && row >= 0 && row < settingsItemCount) {
+            int row = settingAt(
+                (short)LOWORD(lParam), (short)HIWORD(lParam)
+            );
+            if (row >= 0) {
                 selectedSetting = row;
-                if (settingsItems[row].kind == SETTING_EXIT)
-                    running = false;
-                else
-                    changeSetting(1);
+                changeSetting(message == WM_LBUTTONDOWN ? 1 : -1);
             }
             return 0;
         }
 
-    case WM_RBUTTONDOWN:
         if (message == WM_LBUTTONDOWN)
             leftDragging = true;
         else
@@ -2189,6 +2122,13 @@ LRESULT CALLBACK windowProc(
         double steps =
             (short)HIWORD(wParam) / 120.0;
 
+        if (settingsVisible) {
+            selectedSetting = std::max(0, std::min(
+                settings::COUNT - 1, selectedSetting - (int)steps
+            ));
+            return 0;
+        }
+
         if (orbitMode) {
             orbitDistance *= std::pow(
                 0.85, steps
@@ -2224,7 +2164,14 @@ LRESULT CALLBACK windowProc(
 // Startup graphics selector
 // ---------------------------------------------------------------------------
 
-int selectedPreset = -1;
+int launcherResult = -1; // 1 start, 0 closed, -1 still open.
+
+enum {
+    BUTTON_PRESET = 101, // One for each preset.
+    BUTTON_LAST = 110,
+    BOX_FULL_SCREEN,
+    LIST_RESOLUTION
+};
 
 LRESULT CALLBACK launcherProc(
     HWND hwnd,
@@ -2234,9 +2181,22 @@ LRESULT CALLBACK launcherProc(
 ) {
     if (message == WM_COMMAND) {
         int id = LOWORD(wParam);
+        bool preset = id >= BUTTON_PRESET
+            && id < BUTTON_PRESET + settings::PRESET_COUNT;
 
-        if (id >= 101 && id <= 103) {
-            selectedPreset = id - 101;
+        if (preset || id == BUTTON_LAST) {
+            settings::values[settings::FULL_SCREEN] =
+                IsDlgButtonChecked(hwnd, BOX_FULL_SCREEN) == BST_CHECKED;
+
+            LRESULT mode = SendDlgItemMessageA(
+                hwnd, LIST_RESOLUTION, CB_GETCURSEL, 0, 0
+            );
+            if (mode >= 0)
+                settings::values[settings::RESOLUTION] = (int)mode;
+
+            if (preset)
+                settings::usePreset(id - BUTTON_PRESET);
+            launcherResult = 1;
             DestroyWindow(hwnd);
         }
 
@@ -2244,7 +2204,7 @@ LRESULT CALLBACK launcherProc(
     }
 
     if (message == WM_CLOSE) {
-        selectedPreset = -2;
+        launcherResult = 0;
         DestroyWindow(hwnd);
         return 0;
     }
@@ -2254,7 +2214,25 @@ LRESULT CALLBACK launcherProc(
     );
 }
 
-int choosePreset(HINSTANCE instance) {
+// Add one Windows control to the start window.
+HWND addControl(
+    HWND parent,
+    const char* type,
+    const char* label,
+    DWORD style,
+    int x, int y, int width, int height,
+    int id
+) {
+    return CreateWindowA(
+        type, label, WS_CHILD | WS_VISIBLE | style,
+        x, y, width, height,
+        parent, (HMENU)(INT_PTR)id, GetModuleHandleA(0), 0
+    );
+}
+
+// Let the user choose the graphics settings. Returns false if they closed
+// the window instead.
+bool chooseSettings(HINSTANCE instance, bool settingsSaved) {
     WNDCLASSA wc;
     ZeroMemory(&wc, sizeof(wc));
 
@@ -2272,50 +2250,76 @@ int choosePreset(HINSTANCE instance) {
         "Historyviewer - graphics",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
         CW_USEDEFAULT, CW_USEDEFAULT,
-        470, 180,
+        570, 225,
         0, 0, instance, 0
     );
 
     if (!launcher)
-        return -2;
+        return false;
 
-    CreateWindowA(
-        "STATIC",
+    addControl(
+        launcher, "STATIC",
         "Choose a preset. Start with Low on older hardware.",
-        WS_CHILD | WS_VISIBLE,
-        20, 20, 420, 25,
-        launcher, 0, instance, 0
+        0, 20, 20, 520, 25, 0
     );
 
-    const char* labels[] = {
-        "Low", "Medium", "High"
-    };
-
-    for (int i = 0; i < 3; ++i) {
-        CreateWindowA(
-            "BUTTON",
-            labels[i],
-            WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-            20 + i * 145, 65,
-            130, 35,
-            launcher,
-            (HMENU)(INT_PTR)(101 + i),
-            instance,
-            0
+    for (int i = 0; i < settings::PRESET_COUNT; ++i) {
+        addControl(
+            launcher, "BUTTON", settings::presetName(i),
+            BS_PUSHBUTTON | WS_TABSTOP,
+            20 + i * 104, 55, 98, 35, BUTTON_PRESET + i
         );
     }
 
+    HWND last = addControl(
+        launcher, "BUTTON", "Use the last settings",
+        BS_PUSHBUTTON | WS_TABSTOP, 20, 100, 202, 35, BUTTON_LAST
+    );
+    EnableWindow(last, settingsSaved);
+
+    addControl(
+        launcher, "BUTTON", "Full screen",
+        BS_AUTOCHECKBOX | WS_TABSTOP, 20, 150, 120, 25, BOX_FULL_SCREEN
+    );
+    CheckDlgButton(
+        launcher, BOX_FULL_SCREEN,
+        settings::values[settings::FULL_SCREEN] ? BST_CHECKED : BST_UNCHECKED
+    );
+
+    HWND list = addControl(
+        launcher, "COMBOBOX", "",
+        CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+        150, 150, 200, 220, LIST_RESOLUTION
+    );
+    const std::vector<settings::DisplayMode>& modes =
+        settings::displayModes();
+    for (size_t i = 0; i < modes.size(); ++i) {
+        char line[80];
+        std::sprintf(
+            line, "%d x %d, %d-bit",
+            modes[i].width, modes[i].height, modes[i].bits
+        );
+        SendMessageA(list, CB_ADDSTRING, 0, (LPARAM)line);
+    }
+    SendMessageA(
+        list, CB_SETCURSEL, settings::values[settings::RESOLUTION], 0
+    );
+
     ShowWindow(launcher, SW_SHOW);
+    if (settingsSaved)
+        SetFocus(last);
 
     MSG message;
 
-    while (selectedPreset == -1
+    while (launcherResult == -1
            && GetMessage(&message, 0, 0, 0) > 0) {
-        TranslateMessage(&message);
-        DispatchMessage(&message);
+        if (!IsDialogMessageA(launcher, &message)) {
+            TranslateMessage(&message);
+            DispatchMessage(&message);
+        }
     }
 
-    return selectedPreset;
+    return launcherResult == 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -2335,11 +2339,25 @@ bool initializeOpenGL(HINSTANCE instance) {
     if (!RegisterClassA(&wc))
         return false;
 
+    // Change the screen mode first, because the drawing format of the window
+    // depends on its colour depth.
+    screenMode = settings::values[settings::RESOLUTION];
+    fullScreen = settings::values[settings::FULL_SCREEN]
+        && useScreenMode(true);
+
+    if (fullScreen) {
+        const settings::DisplayMode& mode =
+            settings::displayModes()[screenMode];
+        viewportWidth = mode.width;
+        viewportHeight = mode.height;
+    }
+
     windowHandle = CreateWindowA(
         wc.lpszClassName,
         "Historyviewer",
-        WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT,
+        fullScreen ? WS_POPUP : WS_OVERLAPPEDWINDOW,
+        fullScreen ? 0 : CW_USEDEFAULT,
+        fullScreen ? 0 : CW_USEDEFAULT,
         viewportWidth, viewportHeight,
         0, 0, instance, 0
     );
@@ -2360,6 +2378,8 @@ bool initializeOpenGL(HINSTANCE instance) {
         | PFD_DOUBLEBUFFER;
     format.iPixelType = PFD_TYPE_RGBA;
     format.cColorBits = 24;
+    if (fullScreen && settings::displayModes()[screenMode].bits == 16)
+        format.cColorBits = 16;
     format.cDepthBits = 24;
     format.iLayerType = PFD_MAIN_PLANE;
 
@@ -2424,6 +2444,99 @@ bool initializeOpenGL(HINSTANCE instance) {
 }
 
 // ---------------------------------------------------------------------------
+// Data folders
+// ---------------------------------------------------------------------------
+
+// First folder inside parent that contains the given file, or empty.
+std::string folderWithFile(
+    const std::string& parent,
+    const std::string& filename
+) {
+    std::vector<std::string> names;
+    WIN32_FIND_DATAA found;
+    HANDLE search = FindFirstFileA((parent + "\\*").c_str(), &found);
+
+    if (search == INVALID_HANDLE_VALUE)
+        return "";
+
+    do {
+        if (found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            names.push_back(found.cFileName);
+    } while (FindNextFileA(search, &found));
+    FindClose(search);
+
+    std::sort(names.begin(), names.end());
+    for (size_t i = 0; i < names.size(); ++i) {
+        std::string folder = parent + "\\" + names[i];
+        if (names[i] != ".." && common::fileExists(
+                folder + "\\" + filename
+            )) {
+            return folder;
+        }
+    }
+
+    return "";
+}
+
+// Find a generated data folder. It may be next to the terrain folder, in the
+// current folder, next to the program, or in one of the three folders above
+// the program, because Code::Blocks builds to bin\Release. A folder with
+// the usual name comes first, then any folder with the right index file.
+std::string findDataFolder(
+    const std::string& name,
+    const std::string& indexFile
+) {
+    std::vector<std::string> places;
+    if (!terrainFolder.empty())
+        places.push_back(terrainFolder + "\\..");
+    places.push_back(".");
+
+    std::string program = common::programFolder();
+    for (int i = 0; i < 4; ++i) {
+        places.push_back(program);
+        program += "\\..";
+    }
+
+    for (size_t i = 0; i < places.size(); ++i) {
+        std::string folder = places[i] + "\\" + name;
+        if (common::fileExists(folder + "\\" + indexFile))
+            return folder;
+    }
+
+    for (size_t i = 0; i < places.size(); ++i) {
+        std::string folder = folderWithFile(places[i], indexFile);
+        if (!folder.empty())
+            return folder;
+    }
+
+    return name;
+}
+
+// Keep to the frame rate limit. frameStart is when the frame began.
+void waitForNextFrame(
+    const LARGE_INTEGER& frameStart,
+    const LARGE_INTEGER& frequency
+) {
+    const int limit = settings::values[settings::FRAME_LIMIT] * 30;
+    if (limit == 0) {
+        Sleep(1);
+        return;
+    }
+
+    for (;;) {
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        double left = 1.0 / limit
+            - (double)(now.QuadPart - frameStart.QuadPart)
+                / frequency.QuadPart;
+
+        if (left <= 0)
+            return;
+        Sleep(left > 0.002 ? 1 : 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Application entry point
 // ---------------------------------------------------------------------------
 
@@ -2450,6 +2563,7 @@ int WINAPI WinMain(
         );
     }
 
+    // A folder dropped on the program comes in quotation marks.
     if (terrainFolder.size() >= 2
         && terrainFolder[0] == '"'
         && terrainFolder[
@@ -2460,47 +2574,28 @@ int WINAPI WinMain(
         );
     }
 
-    if (terrainFolder.empty())
-        terrainFolder = tilesLocation;
+    if (terrainFolder.empty()) {
+        terrainFolder =
+            findDataFolder(tilesLocation, "terrain_index.txt");
+    }
 
     if (!loadIndex(terrainFolder)) {
         MessageBoxA(
             0,
             "Cannot read terrain_index.txt.\n\n"
-            "Launch with the prepared terrain folder "
-            "as an argument.",
+            "Put the data folders next to the viewer, or launch it with the "
+            "prepared terrain folder as an argument.",
             "Historyviewer",
             MB_OK | MB_ICONERROR
         );
         return 1;
     }
 
-    int preset = choosePreset(instance);
-
-    if (preset < 0)
+    bool settingsSaved = settings::load();
+    if (!chooseSettings(instance, settingsSaved))
         return 0;
-
-    // YOUR EXISTING GRAPHICS PRESET VALUES: unchanged.
-    if (preset == 0) {
-        loadRadius = 800;
-        unloadRadius = 1100;
-        farPlane = 800;
-        memoryBudget = 48 * 1024 * 1024;
-        lodBias = 2;
-    } else if (preset == 1) {
-        loadRadius = 1200;
-        unloadRadius = 1500;
-        farPlane = 1200;
-        memoryBudget = 96 * 1024 * 1024;
-        lodBias = 1;
-    } else {
-        loadRadius = 10000;
-        unloadRadius = 15000;
-        farPlane = 10000;
-        memoryBudget = 192 * 1024 * 1024;
-        lodBias = 0;
-    }
-    setInitialViewerSettings(preset);
+    settings::save();
+    settings::rememberStart();
 
     if (!initializeOpenGL(instance)) {
         MessageBoxA(
@@ -2512,18 +2607,20 @@ int WINAPI WinMain(
         return 1;
     }
 
-    // Low and Medium save graphics memory with compressed textures. Low also
-    // leaves out the blending between mipmaps, which old cards do slowly.
     common::initializeGraphics();
-    common::setTextureOptions(preset < 2, preset > 0);
+    common::setTextureOptions(
+        settings::values[settings::TEXTURE_SIZE],
+        settings::values[settings::TEXTURE_COMPRESSION] != 0
+    );
+
+    const std::string landcoverFolder =
+        findDataFolder(landcoverLocation, "vegetation_index.txt");
 
     // Textures must be created while the OpenGL context is current.
-    vegetation::setPreset(preset);
-
     std::string vegetationError;
 
     if (!vegetation::initialize(
-        vegetationLocation,
+        landcoverFolder,
         vegetationError
     )) {
         MessageBoxA(
@@ -2564,7 +2661,7 @@ int WINAPI WinMain(
     std::string buildingError;
 
     if (!buildings.initialize(
-        buildingsLocation,
+        findDataFolder(buildingsLocation, "building_index.txt"),
         buildingError
     )) {
         MessageBoxA(
@@ -2582,7 +2679,7 @@ int WINAPI WinMain(
     std::string roadError;
 
     if (!roads.initialize(
-        roadsLocation,
+        findDataFolder(roadsLocation, "road_index.txt"),
         roadError
     )) {
         MessageBoxA(
@@ -2614,8 +2711,8 @@ int WINAPI WinMain(
         );
     }
 
-    if (initializeGroundMaterials(groundLocation)
-        && initializeGroundIndex(groundLocation)) {
+    if (initializeGroundMaterials(landcoverFolder)
+        && initializeGroundIndex(landcoverFolder)) {
         groundEnabled = true;
     } else {
         shutdownGround();
@@ -2635,7 +2732,6 @@ int WINAPI WinMain(
             tiles[i].groundFilename = found->second;
     }
 
-    applyViewerSettings();
 
 
     unsigned int matchedBuildingTiles = 0;
@@ -2705,12 +2801,15 @@ int WINAPI WinMain(
         return 1;
     }
 
+    applyViewerSettings();
     homeCamera();
 
     LARGE_INTEGER frequency;
     LARGE_INTEGER previous;
     LARGE_INTEGER now;
 
+    // Let Sleep() wait for one millisecond instead of ten or more.
+    timeBeginPeriod(1);
     QueryPerformanceFrequency(&frequency);
     QueryPerformanceCounter(&previous);
 
@@ -2756,7 +2855,14 @@ int WINAPI WinMain(
             fpsFrames = 0;
         }
 
-        Sleep(1);
+        waitForNextFrame(now, frequency);
+    }
+    timeEndPeriod(1);
+
+    settings::save();
+    if (fullScreen) {
+        fullScreen = false;
+        useScreenMode(false);
     }
 
     // Cooperatively stop the background loader.

@@ -74,19 +74,14 @@ std::string filenameForTerrain(const std::string& terrainFilename);
 // Cancellation callback is your existing loaderShouldStop().
 Data* load(const std::string& filename, bool (*cancelled)());
 
-// Configure range, density, and available LODs for Low/Medium/High.
-void setPreset(int preset);
-
-// Configure the number of upright intersecting billboard cards.
-// Presets use 2 for Low, 3 for Medium, and 4 for High.
-void setBillboardCount(int count);
-
-// Override preset detail without changing tile residency or tile readiness.
-// densityDivisor renders approximately one of every N placements.
+// Choose the simplest picture level allowed near the camera (0 to 2), the
+// number of crossed cards (1 to 4, a single card turns to the camera), one
+// of how many plants is drawn, and the farthest distance in metres.
 void setRenderSettings(
     int minimumLod,
     int billboardCount,
-    int densityDivisor
+    int densityDivisor,
+    double maximumDistance
 );
 
 // Largest amount of graphics memory used for plants.
