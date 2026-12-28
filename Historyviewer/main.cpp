@@ -1,13 +1,6 @@
-// Request Windows XP-compatible API declarations.
-// Actual XP compatibility also depends on the compiler and runtime.
-#define WINVER 0x0501
-#define _WIN32_WINNT 0x0501
-
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-
-#include <windows.h>
-#include <GL/gl.h>
+#include "common.h"
+#include "models.h"
+#include "vegetation.h"
 
 #include <algorithm>
 #include <cmath>
@@ -18,11 +11,9 @@
 #include <string>
 #include <vector>
 
-#include "vegetation.h"
-#include "buildings.h"
-#include "roads.h"
-
 using namespace std;
+using common::readBytes;
+using common::readLine;
 
 // Existing terrain location:
 const string tilesLocation = "espoo2008_terrain_quick";
@@ -91,31 +82,72 @@ struct Vertex {
     float nx, ny, nz;
 };
 
+// Material of terrain without a ground texture.
+const unsigned int NO_GROUND_TEXTURE = 0xFFFFFFFFu;
+
 struct Mesh {
+    // The arrays are empty once they are in graphics memory. A mesh with at
+    // most 65536 vertices uses the short indices, which are faster on old
+    // graphics cards.
     std::vector<Vertex> vertices;
     std::vector<unsigned int> indices;
-    std::vector<unsigned int> triangleCells;
+    std::vector<unsigned short> shortIndices;
 
+    common::Buffer vertexBuffer;
+    common::Buffer indexBuffer;
+    bool usesShortIndices;
+    unsigned int indexCount;
+
+    // Triangles with the same ground texture lie next to each other.
     struct MaterialGroup {
         unsigned int material;
-        std::vector<unsigned int> indices;
+        unsigned int first;
+        unsigned int count;
     };
     std::vector<MaterialGroup> materialGroups;
-    std::vector<unsigned int> untexturedIndices;
+
+    Mesh()
+        : vertexBuffer(common::VERTEX_BUFFER),
+          indexBuffer(common::INDEX_BUFFER),
+          usesShortIndices(false),
+          indexCount(0) {}
+
+    // Move the arrays to graphics memory if possible. Main thread only.
+    void upload() {
+        if (vertices.empty() || indexCount == 0)
+            return;
+
+        bool uploaded = vertexBuffer.upload(
+            &vertices[0], vertices.size() * sizeof(Vertex)
+        );
+        if (uploaded) {
+            uploaded = usesShortIndices
+                ? indexBuffer.upload(&shortIndices[0], indexCount * 2)
+                : indexBuffer.upload(&indices[0], indexCount * 4);
+        }
+
+        if (!uploaded) {
+            vertexBuffer.release();
+            return;
+        }
+
+        std::vector<Vertex>().swap(vertices);
+        std::vector<unsigned int>().swap(indices);
+        std::vector<unsigned short>().swap(shortIndices);
+    }
 
     size_t bytes() const {
-        size_t total = vertices.capacity() * sizeof(Vertex)
+        return vertices.capacity() * sizeof(Vertex)
             + indices.capacity() * sizeof(unsigned int)
-            + triangleCells.capacity() * sizeof(unsigned int);
-        total += untexturedIndices.capacity() * sizeof(unsigned int);
-        for (size_t i = 0; i < materialGroups.size(); ++i)
-            total += sizeof(MaterialGroup)
-                + materialGroups[i].indices.capacity()
-                    * sizeof(unsigned int);
-        return total;
+            + shortIndices.capacity() * sizeof(unsigned short)
+            + materialGroups.capacity() * sizeof(MaterialGroup)
+            + vertexBuffer.bytes()
+            + indexBuffer.bytes();
     }
 };
 
+// Ground material map of a tile. The map itself is emptied once the terrain
+// triangles have been grouped by it.
 struct GroundData {
     unsigned int columns;
     unsigned int rows;
@@ -139,12 +171,12 @@ struct Tile {
 
     std::string roadFilename;
     std::string groundFilename;
-    roads::Data* roadsData;
+    models::Data* roadsData;
     GroundData* groundData;
 
 
     vegetation::Data* plants;
-    buildings::Data* structures;
+    models::Data* structures;
 
     double xmin, ymin;
     double xmax, ymax;
@@ -180,10 +212,13 @@ struct Result {
     int lod;
     Mesh* mesh;
     vegetation::Data* plants;
-    buildings::Data* structures;
-    roads::Data* roadsData;
+    models::Data* structures;
+    models::Data* roadsData;
     GroundData* groundData;
 };
+
+models::Layer buildings(models::BUILDINGS);
+models::Layer roads(models::ROADS);
 
 std::vector<GroundMaterial> groundMaterials;
 std::map<std::string, std::string> groundFiles;
@@ -248,10 +283,12 @@ struct ViewerSettings {
     int vegetationCards;
     int vegetationLodFloor;
     int vegetationDensity;
+    int fog;
+    int sky;
 };
 
 ViewerSettings viewerSettings = {
-    1200, 1500, 1800, 96, 1, 3, 0, 1
+    1200, 1500, 1800, 96, 1, 3, 0, 1, 1, 1
 };
 
 struct SettingsItem {
@@ -271,6 +308,8 @@ enum {
     SETTING_VEGETATION_CARDS,
     SETTING_VEGETATION_LOD,
     SETTING_VEGETATION_DENSITY,
+    SETTING_FOG,
+    SETTING_SKY,
     SETTING_EXIT
 };
 
@@ -283,6 +322,8 @@ const SettingsItem settingsItems[] = {
     {"Vegetation cards", SETTING_VEGETATION_CARDS, 2, 4, 1},
     {"Vegetation LOD floor", SETTING_VEGETATION_LOD, 0, 2, 1},
     {"Vegetation density (1/N)", SETTING_VEGETATION_DENSITY, 1, 16, 1},
+    {"Fog", SETTING_FOG, 0, 1, 1},
+    {"Sky", SETTING_SKY, 0, 1, 1},
     {"Exit to Windows", SETTING_EXIT, 0, 0, 0}
 };
 
@@ -311,68 +352,8 @@ bool loaderShouldStop() {
 // Terrain-file loading
 // ---------------------------------------------------------------------------
 
-bool readBytes(std::ifstream& file, void* data, size_t bytes) {
-    file.read((char*)data, (std::streamsize)bytes);
-    return !!file;
-}
-
 bool readUInt(std::ifstream& file, unsigned int& value) {
     return readBytes(file, &value, 4);
-}
-
-std::string terrainKey(const std::string& filename) {
-    std::string result = filename;
-    std::string::size_type separator = result.find_last_of("\\/");
-    if (separator != std::string::npos)
-        result = result.substr(separator + 1);
-    for (size_t i = 0; i < result.size(); ++i) {
-        if (result[i] >= 'A' && result[i] <= 'Z')
-            result[i] = (char)(result[i] - 'A' + 'a');
-    }
-    std::string::size_type dot = result.find_last_of('.');
-    if (dot != std::string::npos)
-        result.erase(dot);
-    return result;
-}
-
-GLuint loadGroundTexture(const std::string& filename) {
-    std::ifstream file(filename.c_str(), std::ios::binary);
-    if (!file) return 0;
-
-    unsigned char header[18];
-    if (!readBytes(file, header, sizeof(header)))
-        return 0;
-
-    unsigned int width = header[12] | (header[13] << 8);
-    unsigned int height = header[14] | (header[15] << 8);
-    if (header[0] != 0 || header[1] != 0 || header[2] != 2
-        || header[16] != 32 || header[17] != 8
-        || width == 0 || height == 0 || width > 2048 || height > 2048)
-        return 0;
-
-    std::vector<unsigned char> pixels(
-        (size_t)width * height * 4
-    );
-    if (!readBytes(file, &pixels[0], pixels.size()))
-        return 0;
-
-    for (size_t i = 0; i < pixels.size(); i += 4)
-        std::swap(pixels[i], pixels[i + 2]);
-
-    GLuint texture = 0;
-    glGenTextures(1, &texture);
-    if (!texture) return 0;
-    glBindTexture(GL_TEXTURE_2D, texture);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-    glTexImage2D(
-        GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0,
-        GL_RGBA, GL_UNSIGNED_BYTE, &pixels[0]
-    );
-    return texture;
 }
 
 bool initializeGroundMaterials(const std::string& folder) {
@@ -380,10 +361,7 @@ bool initializeGroundMaterials(const std::string& folder) {
     if (!file) return false;
 
     std::string line;
-    std::getline(file, line);
-    if (!line.empty() && line[line.size() - 1] == '\r')
-        line.erase(line.size() - 1);
-    if (line != "GROUND_MATERIALS_V1")
+    if (!readLine(file, line) || line != "GROUND_MATERIALS_V1")
         return false;
 
     unsigned int count = 0;
@@ -396,8 +374,9 @@ bool initializeGroundMaterials(const std::string& folder) {
         std::string relative;
         if (!(file >> material.id >> relative))
             return false;
-        material.texture = loadGroundTexture(
-            folder + "\\" + relative
+        material.texture = common::loadTexture(
+            common::joinPath(folder, relative),
+            common::TEXTURE_REPEATING
         );
         if (!material.texture)
             return false;
@@ -410,10 +389,7 @@ bool initializeGroundIndex(const std::string& folder) {
     std::ifstream file((folder + "\\ground_index.txt").c_str());
     if (!file) return false;
     std::string magic;
-    std::getline(file, magic);
-    if (!magic.empty() && magic[magic.size() - 1] == '\r')
-        magic.erase(magic.size() - 1);
-    if (magic != "GROUND_INDEX_V1")
+    if (!readLine(file, magic) || magic != "GROUND_INDEX_V1")
         return false;
 
     unsigned int count = 0;
@@ -424,7 +400,8 @@ bool initializeGroundIndex(const std::string& folder) {
         std::string relative;
         if (!(file >> terrain >> relative))
             return false;
-        groundFiles[terrainKey(terrain)] = folder + "\\" + relative;
+        groundFiles[common::fileKey(terrain)] =
+            common::joinPath(folder, relative);
     }
 
     return true;
@@ -472,66 +449,79 @@ GroundData* loadGround(const std::string& filename) {
     return data;
 }
 
+// Put the triangles with the same ground texture next to each other.
 void buildGroundGroups(
     Mesh* mesh,
     GroundData* ground,
     const Tile& tile
 ) {
-    if (!mesh || !ground || mesh->triangleCells.empty())
+    if (!mesh || !ground || ground->materials.empty())
         return;
 
-    std::map<unsigned int, size_t> groups;
-    size_t triangleCount = mesh->triangleCells.size();
+    const size_t triangleCount = mesh->indices.size() / 3;
+    std::vector<unsigned int> triangleMaterials(triangleCount);
+    std::map<unsigned int, unsigned int> next; // Material -> next index.
+
     for (size_t triangle = 0; triangle < triangleCount; ++triangle) {
-        unsigned int first = (unsigned int)(triangle * 3);
-        if (first + 2 >= mesh->indices.size())
-            continue;
-        unsigned int a = mesh->indices[first];
-        unsigned int b = mesh->indices[first + 1];
-        unsigned int c = mesh->indices[first + 2];
-        double x = (
-            mesh->vertices[a].x
-            + mesh->vertices[b].x
-            + mesh->vertices[c].x
-        ) / 3.0;
-        double south = (
-            mesh->vertices[a].z
-            + mesh->vertices[b].z
-            + mesh->vertices[c].z
-        ) / 3.0;
+        const unsigned int* corners = &mesh->indices[triangle * 3];
+        const Vertex& a = mesh->vertices[corners[0]];
+        const Vertex& b = mesh->vertices[corners[1]];
+        const Vertex& c = mesh->vertices[corners[2]];
+        double x = ((double)a.x + b.x + c.x) / 3.0;
+        double south = ((double)a.z + b.z + c.z) / 3.0;
         double worldY = tile.ymax - south;
-        int column = (int)std::floor(
-            x / ground->resolution
-        );
+        int column = (int)std::floor(x / ground->resolution);
         int row = (int)std::floor(
             (worldY - tile.ymin) / ground->resolution
         );
-        if (column < 0 || row < 0
-            || column >= (int)ground->columns
-            || row >= (int)ground->rows) {
-            mesh->untexturedIndices.push_back(a);
-            mesh->untexturedIndices.push_back(b);
-            mesh->untexturedIndices.push_back(c);
-            continue;
+
+        unsigned int material = NO_GROUND_TEXTURE;
+        if (column >= 0 && row >= 0
+            && column < (int)ground->columns
+            && row < (int)ground->rows) {
+            material =
+                ground->materials[(size_t)row * ground->columns + column];
+            if (material >= groundMaterials.size())
+                material = NO_GROUND_TEXTURE;
         }
-        unsigned int material =
-            ground->materials[(size_t)row * ground->columns + column];
-        std::map<unsigned int, size_t>::iterator found =
-            groups.find(material);
-        size_t groupIndex;
-        if (found == groups.end()) {
-            groupIndex = mesh->materialGroups.size();
-            groups[material] = groupIndex;
-            Mesh::MaterialGroup group;
-            group.material = material;
-            mesh->materialGroups.push_back(group);
-        } else {
-            groupIndex = found->second;
-        }
-        Mesh::MaterialGroup& group = mesh->materialGroups[groupIndex];
-        group.indices.push_back(a);
-        group.indices.push_back(b);
-        group.indices.push_back(c);
+
+        triangleMaterials[triangle] = material;
+        next[material] += 3;
+    }
+
+    unsigned int first = 0;
+    std::map<unsigned int, unsigned int>::iterator item;
+    for (item = next.begin(); item != next.end(); ++item) {
+        Mesh::MaterialGroup group;
+        group.material = item->first;
+        group.first = first;
+        group.count = item->second;
+        mesh->materialGroups.push_back(group);
+        item->second = first;
+        first += group.count;
+    }
+
+    std::vector<unsigned int> sorted(mesh->indices.size());
+    for (size_t triangle = 0; triangle < triangleCount; ++triangle) {
+        unsigned int& position = next[triangleMaterials[triangle]];
+        for (int corner = 0; corner < 3; ++corner)
+            sorted[position++] = mesh->indices[triangle * 3 + corner];
+    }
+    mesh->indices.swap(sorted);
+
+    std::vector<unsigned short>().swap(ground->materials);
+}
+
+// Choose the index size after the triangles are in their final order.
+void finishIndices(Mesh* mesh) {
+    mesh->indexCount = (unsigned int)mesh->indices.size();
+    mesh->usesShortIndices = mesh->vertices.size() <= 65536;
+
+    if (mesh->usesShortIndices) {
+        mesh->shortIndices.assign(
+            mesh->indices.begin(), mesh->indices.end()
+        );
+        std::vector<unsigned int>().swap(mesh->indices);
     }
 }
 
@@ -737,9 +727,6 @@ Mesh* loadTerrain(const std::string& filename, int requestedLOD) {
                                 candidates[triangle * 3 + k]
                             );
                         }
-                        mesh->triangleCells.push_back(
-                            r * (columns - 1) + c
-                        );
                     }
                 }
             }
@@ -845,8 +832,8 @@ DWORD WINAPI loaderMain(void*) {
         );
 
         vegetation::Data* plants = 0;
-        buildings::Data* structures = 0;
-        roads::Data* roadsData = 0;
+        models::Data* structures = 0;
+        models::Data* roadsData = 0;
         GroundData* groundData = 0;
 
         if (mesh && !loaderShouldStop()) {
@@ -857,14 +844,14 @@ DWORD WINAPI loaderMain(void*) {
         }
 
         if (mesh && !loaderShouldStop()) {
-            structures = buildings::load(
+            structures = buildings.load(
                 tiles[request.tile].buildingFilename,
                 loaderShouldStop
             );
         }
 
         if (mesh && !loaderShouldStop()) {
-            roadsData = roads::load(
+            roadsData = roads.load(
                 tiles[request.tile].roadFilename,
                 loaderShouldStop
             );
@@ -873,6 +860,8 @@ DWORD WINAPI loaderMain(void*) {
             groundData = loadGround(
                 tiles[request.tile].groundFilename
             );
+            buildGroundGroups(mesh, groundData, tiles[request.tile]);
+            finishIndices(mesh);
         }
 
         if (loaderShouldStop()) {
@@ -1010,7 +999,13 @@ void updateStreaming() {
         tile.structures = result.structures;
         tile.roadsData = result.roadsData;
         tile.groundData = result.groundData;
-        buildGroundGroups(tile.mesh, tile.groundData, tile);
+
+        tile.mesh->upload();
+        if (tile.structures)
+            tile.structures->upload();
+        if (tile.roadsData)
+            tile.roadsData->upload();
+
         tile.loadedLOD = result.lod;
 
         if (tileComplete(tile))
@@ -1324,27 +1319,18 @@ void extractFrustum() {
 }
 
 bool visible(const Tile& tile) {
-    double x0 = tile.xmin - originX - camera.x;
-    double x1 = tile.xmax - originX - camera.x;
-    double y0 = tile.zmin - originZ - camera.y;
-    double y1 = tile.zmax - originZ - camera.y;
-    double z0 = originY - tile.ymax - camera.z;
-    double z1 = originY - tile.ymin - camera.z;
+    const double minimum[3] = {
+        tile.xmin - originX - camera.x,
+        tile.zmin - originZ - camera.y,
+        originY - tile.ymax - camera.z
+    };
+    const double maximum[3] = {
+        tile.xmax - originX - camera.x,
+        tile.zmax - originZ - camera.y,
+        originY - tile.ymin - camera.z
+    };
 
-    for (int p = 0; p < 6; ++p) {
-        double x = planes[p][0] >= 0 ? x1 : x0;
-        double y = planes[p][1] >= 0 ? y1 : y0;
-        double z = planes[p][2] >= 0 ? z1 : z0;
-
-        if (planes[p][0]*x
-            + planes[p][1]*y
-            + planes[p][2]*z
-            + planes[p][3] < 0) {
-            return false;
-        }
-    }
-
-    return true;
+    return common::visibleBox(minimum, maximum, planes);
 }
 
 void applyViewerSettings() {
@@ -1364,13 +1350,14 @@ void applyViewerSettings() {
         (size_t)viewerSettings.cacheMegabytes * 1024 * 1024;
     lodBias = viewerSettings.terrainDetail;
 
-    buildings::setMaximumDistance(viewerSettings.viewDistance);
-    roads::setMaximumDistance(viewerSettings.viewDistance);
+    buildings.setMaximumDistance(viewerSettings.viewDistance);
+    roads.setMaximumDistance(viewerSettings.viewDistance);
     vegetation::setRenderSettings(
         viewerSettings.vegetationLodFloor,
         viewerSettings.vegetationCards,
         viewerSettings.vegetationDensity
     );
+    vegetation::setBufferLimit(memoryBudget / 4);
 }
 
 void setInitialViewerSettings(int preset) {
@@ -1395,6 +1382,8 @@ double settingValue(int index) {
     case SETTING_VEGETATION_CARDS: return viewerSettings.vegetationCards;
     case SETTING_VEGETATION_LOD: return viewerSettings.vegetationLodFloor;
     case SETTING_VEGETATION_DENSITY: return viewerSettings.vegetationDensity;
+    case SETTING_FOG: return viewerSettings.fog;
+    case SETTING_SKY: return viewerSettings.sky;
     default: return 0;
     }
 }
@@ -1438,6 +1427,12 @@ void changeSetting(int direction) {
     case SETTING_VEGETATION_DENSITY:
         viewerSettings.vegetationDensity = (int)value;
         break;
+    case SETTING_FOG:
+        viewerSettings.fog = (int)value;
+        break;
+    case SETTING_SKY:
+        viewerSettings.sky = (int)value;
+        break;
     }
 
     applyViewerSettings();
@@ -1450,7 +1445,10 @@ void formatSettingValue(int index, char* output, size_t capacity) {
     }
 
     double value = settingValue(index);
-    if (settingsItems[index].kind == SETTING_CACHE
+    if (settingsItems[index].kind == SETTING_FOG
+        || settingsItems[index].kind == SETTING_SKY) {
+        std::sprintf(output, "%s", value ? "on" : "off");
+    } else if (settingsItems[index].kind == SETTING_CACHE
         || settingsItems[index].kind == SETTING_TERRAIN_DETAIL
         || settingsItems[index].kind == SETTING_VEGETATION_CARDS
         || settingsItems[index].kind == SETTING_VEGETATION_LOD
@@ -1575,6 +1573,14 @@ void drawOverlay() {
 
     std::sprintf(
         line,
+        "Graphics memory: %.1f MB models | textures %s",
+        common::bufferBytes() / (1024.0 * 1024.0),
+        common::texturesCompressed() ? "compressed" : "uncompressed"
+    );
+    lines.push_back(line);
+
+    std::sprintf(
+        line,
         "Ground textures: %s",
         groundEnabled ? "on" : "off"
     );
@@ -1583,22 +1589,22 @@ void drawOverlay() {
     std::sprintf(
         line,
         "Buildings: %s | %lu drawn | %lu triangles | %u indexed tiles | %ld load errors",
-        buildings::enabled ? "on" : "off",
-        buildings::drawnBuildings,
-        buildings::drawnTriangles,
-        buildings::indexedTileCount(),
-        buildings::failedLoadCount()
+        buildings.enabled ? "on" : "off",
+        buildings.drawnItems,
+        buildings.drawnTriangles,
+        buildings.indexedTileCount(),
+        buildings.failedLoadCount()
     );
     lines.push_back(line);
 
     std::sprintf(
         line,
         "Roads: %s | %lu drawn | %lu triangles | %u indexed tiles | %ld load errors",
-        roads::enabled ? "on" : "off",
-        roads::drawnRoads,
-        roads::drawnTriangles,
-        roads::indexedTileCount(),
-        roads::failedLoadCount()
+        roads.enabled ? "on" : "off",
+        roads.drawnItems,
+        roads.drawnTriangles,
+        roads.indexedTileCount(),
+        roads.failedLoadCount()
     );
     lines.push_back(line);
 
@@ -1627,12 +1633,13 @@ void drawSettingsMenu() {
 
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_LIGHTING);
+    glDisable(GL_CULL_FACE);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
-    const int left = std::max(20, viewportWidth / 2 - 260);
+    const int left = std::max(20, viewportWidth / 2 - 295);
     const int top = std::max(20, viewportHeight / 2 - 250);
-    const int width = 520;
+    const int width = 590;
     const int rowHeight = 38;
 
     const int bottom =
@@ -1679,6 +1686,7 @@ void drawSettingsMenu() {
     }
 
     glDisable(GL_BLEND);
+    glEnable(GL_CULL_FACE);
     glEnable(GL_DEPTH_TEST);
     glPopMatrix();
     glMatrixMode(GL_PROJECTION);
@@ -1690,9 +1698,83 @@ void drawSettingsMenu() {
 // Scene rendering
 // ---------------------------------------------------------------------------
 
+// Colour of the background, and of the fog that hides the edge of the view.
+const GLfloat BACKGROUND[4] = { 0.25f, 0.32f, 0.40f, 1 };
+
+void useFog(bool on) {
+    if (!on || !viewerSettings.fog) {
+        glDisable(GL_FOG);
+        return;
+    }
+
+    glEnable(GL_FOG);
+    glFogi(GL_FOG_MODE, GL_LINEAR);
+    glFogfv(GL_FOG_COLOR, BACKGROUND);
+    glFogf(GL_FOG_START, (GLfloat)(farPlane * 0.7));
+    glFogf(GL_FOG_END, (GLfloat)farPlane);
+}
+
+// A dome around the camera: the background colour at the horizon, darker
+// and bluer above. Below the horizon the plain background remains.
+void drawSky() {
+    const int sides = 24;
+    const int rings = 3;
+    const double angles[rings + 1] = { 0, 0.25, 0.7, PI / 2 };
+    const GLfloat colours[rings + 1][3] = {
+        { BACKGROUND[0], BACKGROUND[1], BACKGROUND[2] },
+        { 0.22f, 0.30f, 0.41f },
+        { 0.17f, 0.25f, 0.39f },
+        { 0.13f, 0.20f, 0.35f }
+    };
+
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_LIGHTING);
+    glDisable(GL_CULL_FACE);
+
+    for (int ring = 0; ring < rings; ++ring) {
+        glBegin(GL_QUAD_STRIP);
+        for (int side = 0; side <= sides; ++side) {
+            double direction = 2 * PI * side / sides;
+            for (int k = 0; k < 2; ++k) {
+                double radius = 10 * std::cos(angles[ring + k]);
+                glColor3fv(colours[ring + k]);
+                glVertex3d(
+                    radius * std::sin(direction),
+                    10 * std::sin(angles[ring + k]),
+                    radius * std::cos(direction)
+                );
+            }
+        }
+        glEnd();
+    }
+
+    glEnable(GL_CULL_FACE);
+    glEnable(GL_DEPTH_TEST);
+}
+
+// Draw count indices of the terrain mesh, starting from the given one.
+void drawTerrain(const Mesh& mesh, unsigned int first, unsigned int count) {
+    const char* indices = 0;
+
+    if (mesh.indexBuffer.empty()) {
+        indices = mesh.usesShortIndices
+            ? (const char*)&mesh.shortIndices[0]
+            : (const char*)&mesh.indices[0];
+    }
+
+    glDrawElements(
+        GL_TRIANGLES,
+        (GLsizei)count,
+        mesh.usesShortIndices ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT,
+        indices + (size_t)first * (mesh.usesShortIndices ? 2 : 4)
+    );
+}
+
 void render() {
     glViewport(0, 0, viewportWidth, viewportHeight);
-    glClearColor(0.25f, 0.32f, 0.40f, 1);
+    glClearColor(
+        BACKGROUND[0], BACKGROUND[1], BACKGROUND[2], BACKGROUND[3]
+    );
 
     glClear(
         GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT
@@ -1720,7 +1802,7 @@ void render() {
     Vec up = cross(right, forward);
 
     // Rotation only; each renderer supplies camera-relative translation.
-    double view[16] = {
+    const double rotation[16] = {
         right.x, up.x, -forward.x, 0,
         right.y, up.y, -forward.y, 0,
         right.z, up.z, -forward.z, 0,
@@ -1728,8 +1810,12 @@ void render() {
     };
 
     glMatrixMode(GL_MODELVIEW);
-    glLoadMatrixd(view);
+    glLoadMatrixd(rotation);
     extractFrustum();
+
+    if (viewerSettings.sky)
+        drawSky();
+    useFog(true);
 
     GLfloat lightPosition[] = {
         -0.4f, 0.8f, 0.3f, 0
@@ -1769,6 +1855,17 @@ void render() {
     drawnTiles = 0;
     drawnTriangles = 0;
 
+    // Ground textures repeat every 20 metres.
+    const GLfloat sPlane[] = { 0.05f, 0.0f, 0.0f, 0.0f };
+    const GLfloat tPlane[] = { 0.0f, 0.0f, 0.05f, 0.0f };
+    glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
+    glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
+    glTexGenfv(GL_S, GL_OBJECT_PLANE, sPlane);
+    glTexGenfv(GL_T, GL_OBJECT_PLANE, tPlane);
+    glEnable(GL_TEXTURE_GEN_S);
+    glEnable(GL_TEXTURE_GEN_T);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+
     // Terrain.
     for (size_t i = 0; i < tiles.size(); ++i) {
         Tile& tile = tiles[i];
@@ -1786,137 +1883,86 @@ void render() {
             originY - tile.ymax - camera.z
         );
 
-        glVertexPointer(
-            3, GL_FLOAT, sizeof(Vertex),
-            &mesh.vertices[0].x
-        );
-        glNormalPointer(
-            GL_FLOAT, sizeof(Vertex),
-            &mesh.vertices[0].nx
-        );
+        mesh.vertexBuffer.bind();
+        mesh.indexBuffer.bind();
+        const char* start = mesh.vertexBuffer.empty()
+            ? (const char*)&mesh.vertices[0]
+            : 0;
+        glVertexPointer(3, GL_FLOAT, sizeof(Vertex), start);
+        glNormalPointer(GL_FLOAT, sizeof(Vertex), start + 12);
 
-        if (groundEnabled && !mesh.materialGroups.empty()) {
-            glColor3f(1.0f, 1.0f, 1.0f);
-            glEnable(GL_TEXTURE_2D);
-            glEnable(GL_TEXTURE_GEN_S);
-            glEnable(GL_TEXTURE_GEN_T);
-            glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
-            glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
-            GLfloat sPlane[] = { 0.05f, 0.0f, 0.0f, 0.0f };
-            GLfloat tPlane[] = { 0.0f, 0.0f, 0.05f, 0.0f };
-            glTexGenfv(GL_S, GL_OBJECT_PLANE, sPlane);
-            glTexGenfv(GL_T, GL_OBJECT_PLANE, tPlane);
-            glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+        for (size_t j = 0; j < mesh.materialGroups.size(); ++j) {
+            const Mesh::MaterialGroup& group = mesh.materialGroups[j];
 
-            for (size_t group = 0;
-                 group < mesh.materialGroups.size();
-                 ++group) {
-                unsigned int material =
-                    mesh.materialGroups[group].material;
-                if (material >= groundMaterials.size())
-                    continue;
-                glBindTexture(
-                    GL_TEXTURE_2D,
-                    groundMaterials[material].texture
-                );
-                const std::vector<unsigned int>& indices =
-                    mesh.materialGroups[group].indices;
-                if (!indices.empty()) {
-                    glDrawElements(
-                        GL_TRIANGLES,
-                        (GLsizei)indices.size(),
-                        GL_UNSIGNED_INT,
-                        &indices[0]
-                    );
-                }
-            }
-            if (!mesh.untexturedIndices.empty()) {
+            if (group.material == NO_GROUND_TEXTURE) {
                 glDisable(GL_TEXTURE_2D);
                 glColor3f(0.65f, 0.67f, 0.61f);
-                glDrawElements(
-                    GL_TRIANGLES,
-                    (GLsizei)mesh.untexturedIndices.size(),
-                    GL_UNSIGNED_INT,
-                    &mesh.untexturedIndices[0]
+            } else {
+                glEnable(GL_TEXTURE_2D);
+                glBindTexture(
+                    GL_TEXTURE_2D,
+                    groundMaterials[group.material].texture
                 );
+                glColor3f(1.0f, 1.0f, 1.0f);
             }
-            glDisable(GL_TEXTURE_GEN_S);
-            glDisable(GL_TEXTURE_GEN_T);
+            drawTerrain(mesh, group.first, group.count);
+        }
+
+        if (mesh.materialGroups.empty()) {
             glDisable(GL_TEXTURE_2D);
             glColor3f(0.65f, 0.67f, 0.61f);
-        } else {
-            glDrawElements(
-                GL_TRIANGLES,
-                (GLsizei)mesh.indices.size(),
-                GL_UNSIGNED_INT,
-                &mesh.indices[0]
-            );
+            drawTerrain(mesh, 0, mesh.indexCount);
         }
+
+        mesh.vertexBuffer.unbind();
+        mesh.indexBuffer.unbind();
 
         glPopMatrix();
 
         ++drawnTiles;
         drawnTriangles +=
-            (unsigned long)(mesh.indices.size() / 3);
+            (unsigned long)(mesh.indexCount / 3);
     }
 
     glDisableClientState(GL_VERTEX_ARRAY);
     glDisableClientState(GL_NORMAL_ARRAY);
     glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
 
-    // Render roads before buildings or vegetation
-    roads::beginFrame();
+    glDisable(GL_TEXTURE_GEN_S);
+    glDisable(GL_TEXTURE_GEN_T);
+    glDisable(GL_TEXTURE_2D);
 
+    common::View view;
+    view.easting = originX + camera.x;
+    view.elevation = originZ + camera.y;
+    view.northing = originY - camera.z;
+    std::memcpy(view.planes, planes, sizeof(view.planes));
+
+    // Roads, buildings and plants have bounds of their own, which may reach
+    // outside their terrain tile. Tiles whose ground is not in view are
+    // therefore not skipped here.
+    roads.begin(wireframe);
     for (size_t i = 0; i < tiles.size(); ++i) {
-        if (!tileReady(tiles[i]) || !visible(tiles[i]))
-            continue;
-
-        roads::render(
-            tiles[i].roadsData,
-            camera.x, camera.y, camera.z,
-            originX, originY, originZ,
-            planes,
-            wireframe
-        );
+        if (tileReady(tiles[i]))
+            roads.render(tiles[i].roadsData, view);
     }
-
+    roads.end();
 
     // Opaque buildings must be drawn before alpha-tested plants.
-    // Building culling uses complete building bounds, rather than merely
-    // the terrain tile's rectangular footprint.
-    buildings::beginFrame();
-
+    buildings.begin(wireframe);
     for (size_t i = 0; i < tiles.size(); ++i) {
-        if (!tileReady(tiles[i]) || !visible(tiles[i]))
-            continue;
-
-        buildings::render(
-            tiles[i].structures,
-            camera.x, camera.y, camera.z,
-            originX, originY, originZ,
-            planes,
-            wireframe
-        );
+        if (tileReady(tiles[i]))
+            buildings.render(tiles[i].structures, view);
     }
+    buildings.end();
 
-    // Vegetation.
     vegetation::beginFrame();
-
     for (size_t i = 0; i < tiles.size(); ++i) {
-        if (!tileReady(tiles[i]) || !visible(tiles[i]))
-            continue;
-
-        vegetation::collect(
-            tiles[i].plants,
-            camera.x, camera.y, camera.z,
-            originX, originY, originZ,
-            planes,
-            yaw,
-            pitch
-        );
+        if (tileReady(tiles[i]))
+            vegetation::collect(tiles[i].plants, view);
     }
-
     vegetation::draw();
+    useFog(false);
 
     if (orbitMode) {
         glDisable(GL_LIGHTING);
@@ -2034,14 +2080,14 @@ LRESULT CALLBACK windowProc(
                     !vegetation::enabled;
 
             if (wParam == VK_F4)
-                buildings::enabled =
-                    !buildings::enabled;
+                buildings.enabled =
+                    !buildings.enabled;
 
             if (wParam == VK_F5)
                 focusBuildingSample();
 
             if (wParam == VK_F6)
-                roads::enabled = !roads::enabled;
+                roads.enabled = !roads.enabled;
 
             if (wParam == VK_TAB)
                 switchCamera();
@@ -2061,7 +2107,7 @@ LRESULT CALLBACK windowProc(
         if (settingsVisible) {
             int x = (short)LOWORD(lParam);
             int y = (short)HIWORD(lParam);
-            int left = std::max(20, viewportWidth / 2 - 260);
+            int left = std::max(20, viewportWidth / 2 - 295);
             int top = std::max(20, viewportHeight / 2 - 250);
             int row =
                 (y - (top + 46)) / 38;
@@ -2466,6 +2512,11 @@ int WINAPI WinMain(
         return 1;
     }
 
+    // Low and Medium save graphics memory with compressed textures. Low also
+    // leaves out the blending between mipmaps, which old cards do slowly.
+    common::initializeGraphics();
+    common::setTextureOptions(preset < 2, preset > 0);
+
     // Textures must be created while the OpenGL context is current.
     vegetation::setPreset(preset);
 
@@ -2509,11 +2560,10 @@ int WINAPI WinMain(
     }
 
     // Initialize shared building materials and optional tile mappings.
-    buildings::setPreset(preset);
 
     std::string buildingError;
 
-    if (!buildings::initialize(
+    if (!buildings.initialize(
         buildingsLocation,
         buildingError
     )) {
@@ -2525,14 +2575,13 @@ int WINAPI WinMain(
         );
 
         // Terrain and vegetation still work if buildings cannot load.
-        buildings::enabled = false;
+        buildings.enabled = false;
     }
 
-        roads::setPreset(preset);
 
     std::string roadError;
 
-    if (!roads::initialize(
+    if (!roads.initialize(
         roadsLocation,
         roadError
     )) {
@@ -2543,20 +2592,20 @@ int WINAPI WinMain(
             MB_OK | MB_ICONWARNING
         );
 
-        roads::enabled = false;
+        roads.enabled = false;
     }
 
     unsigned int matchedRoadTiles = 0;
 
     for (size_t i = 0; i < tiles.size(); ++i) {
         tiles[i].roadFilename =
-            roads::filenameForTerrain(tiles[i].filename);
+            roads.filenameForTerrain(tiles[i].filename);
 
         if (!tiles[i].roadFilename.empty())
             ++matchedRoadTiles;
     }
 
-    if (roads::indexedTileCount() > 0 && matchedRoadTiles == 0) {
+    if (roads.indexedTileCount() > 0 && matchedRoadTiles == 0) {
         MessageBoxA(
             windowHandle,
             "Road files were indexed, but none matched terrain filenames.",
@@ -2581,7 +2630,7 @@ int WINAPI WinMain(
 
     for (size_t i = 0; i < tiles.size(); ++i) {
         std::map<std::string, std::string>::const_iterator found =
-            groundFiles.find(terrainKey(tiles[i].filename));
+            groundFiles.find(common::fileKey(tiles[i].filename));
         if (found != groundFiles.end())
             tiles[i].groundFilename = found->second;
     }
@@ -2593,7 +2642,7 @@ int WINAPI WinMain(
 
     for (size_t i = 0; i < tiles.size(); ++i) {
         tiles[i].buildingFilename =
-            buildings::filenameForTerrain(
+            buildings.filenameForTerrain(
                 tiles[i].filename
             );
 
@@ -2601,7 +2650,7 @@ int WINAPI WinMain(
             ++matchedBuildingTiles;
     }
 
-    if (buildings::indexedTileCount() > 0
+    if (buildings.indexedTileCount() > 0
         && matchedBuildingTiles == 0) {
         MessageBoxA(
             windowHandle,
@@ -2640,7 +2689,8 @@ int WINAPI WinMain(
 
         DeleteCriticalSection(&loaderLock);
 
-        buildings::shutdown();
+        buildings.shutdown();
+        roads.shutdown();
         vegetation::shutdown();
         shutdownGround();
 
@@ -2779,7 +2829,8 @@ int WINAPI WinMain(
         glDeleteLists(fontBase, 256);
 
     vegetation::shutdown();
-    buildings::shutdown();
+    buildings.shutdown();
+    roads.shutdown();
     shutdownGround();
 
     wglMakeCurrent(0, 0);

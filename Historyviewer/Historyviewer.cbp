@@ -39,14 +39,14 @@
 			<Add library="kernel32" />
 			<Add library="opengl32" />
 		</Linker>
-		<Unit filename="buildings.cpp" />
-		<Unit filename="buildings.h" />
+		<Unit filename="common.cpp" />
+		<Unit filename="common.h" />
 		<Unit filename="main.cpp" />
 		<Unit filename="main_old.cpp">
 			<Option target="&lt;{~None~}&gt;" />
 		</Unit>
-		<Unit filename="roads.cpp" />
-		<Unit filename="roads.h" />
+		<Unit filename="models.cpp" />
+		<Unit filename="models.h" />
 		<Unit filename="vegetation.cpp" />
 		<Unit filename="vegetation.h" />
 		<Extensions>

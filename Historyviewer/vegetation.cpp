@@ -1,28 +1,22 @@
-// XP-compatible Windows declarations.
-#define WINVER 0x0501
-#define _WIN32_WINNT 0x0501
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-
-#include <windows.h>
-#include <GL/gl.h>
-
 #include "vegetation.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <fstream>
 #include <limits>
 #include <map>
 #include <sstream>
 #include <vector>
 
-using namespace std;
+using namespace common;
 
 namespace vegetation {
 
 static const int TEXTURES_PER_ASSET = 12;
+
+// Distances in metres where the plant pictures change to simpler ones.
+static const double SECOND_LOD_DISTANCE = 60;
+static const double THIRD_LOD_DISTANCE = 150;
 
 // Shared appearance data for one species variant.
 struct Asset {
@@ -33,11 +27,11 @@ struct Asset {
     GLuint texture[12]; // Four upright cards for each distance LOD.
 };
 
-// Interleaved vertex format for texture-grouped CPU arrays.
+// One corner of a plant card, 20 bytes.
 struct BillboardVertex {
-    float x, y, z; // Camera-relative position.
-    float u, v;    // Texture coordinate.
-    float r, g, b; // Instance tint.
+    float x, y, z;
+    short u, v;
+    unsigned char r, g, b, a; // Brightness of the plant.
 };
 
 // Shared assets are initialized before the background loader starts.
@@ -50,155 +44,22 @@ static std::map<std::string, std::string> tileFiles;
 // One temporary vertex batch for each asset texture.
 static std::vector< std::vector<BillboardVertex> > batches;
 
-// One eligible plant awaiting distance-prioritized rendering.
-// Pointers remain valid during collect()/draw(); tile eviction happens
-// earlier in the frame, not during vegetation rendering.
-struct PlantCandidate {
-    const Plant* plant; // Resident plant instance.
-    double x, y, z;    // Camera-relative trunk-base position.
-    double distance;   // Distance to approximate card center.
+// Tiles of this frame that are drawn from graphics memory.
+struct BufferedTile {
+    const Data* data;
+    double x, y, z; // Tile origin relative to the camera.
 };
-
-// Reused each frame. This stores candidates, not billboard vertices.
-static std::vector<PlantCandidate> candidates;
-
-// Sort nearer vegetation before farther vegetation.
-static bool nearerPlant(
-    const PlantCandidate& a,
-    const PlantCandidate& b
-) {
-    return a.distance < b.distance;
-}
-
+static std::vector<BufferedTile> bufferedTiles;
 
 static int minimumLOD = 0;          // Low preset can omit near detail.
 static int billboardCount = 3;      // Low uses 2, Medium 3, High 4.
 static int densityDivisor = 1;      // Render one of every N placements.
+static std::size_t bufferLimit = 0; // Graphics memory for plants, in bytes.
+static std::size_t bufferTotal = 0; // In use at the moment.
+static bool bufferBuilt = false;    // At most one tile is built per frame.
 
 bool enabled = true;
 unsigned long drawnPlants = 0;
-
-
-// Read a fixed number of bytes; false indicates a truncated file.
-static bool readBytes(std::ifstream& file, void* target, std::size_t bytes) {
-    file.read((char*)target, (std::streamsize)bytes);
-    return !!file;
-}
-
-
-// Read one metadata line, accepting CRLF and LF.
-static bool readLine(std::ifstream& file, std::string& line) {
-    if (!std::getline(file, line)) return false;
-    if (!line.empty() && line[line.size()-1] == '\r')
-        line.erase(line.size()-1);
-    return true;
-}
-
-
-// Convert portable relative paths into Windows paths.
-static std::string joinPath(
-    const std::string& folder,
-    std::string relative
-) {
-    std::replace(relative.begin(), relative.end(), '/', '\\');
-    return folder + "\\" + relative;
-}
-
-
-// Get a filename independently of its parent directory.
-static std::string basename(const std::string& filename) {
-    std::string::size_type position = filename.find_last_of("\\/");
-    return position == std::string::npos
-        ? filename : filename.substr(position + 1);
-}
-
-// Case-insensitive terrain filename key, matching buildings and roads.
-static std::string fileKey(const std::string& filename) {
-    std::string result = basename(filename);
-
-    for (std::size_t i = 0; i < result.size(); ++i) {
-        if (result[i] >= 'A' && result[i] <= 'Z')
-            result[i] = (char)(result[i] - 'A' + 'a');
-    }
-
-    std::string::size_type dot = result.find_last_of('.');
-    if (dot != std::string::npos)
-        result.erase(dot);
-
-    return result;
-}
-
-static bool fileExists(const std::string& filename) {
-    DWORD attributes = GetFileAttributesA(filename.c_str());
-    return attributes != INVALID_FILE_ATTRIBUTES
-        && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
-}
-
-
-// Load the converter's uncompressed 32-bit bottom-origin TGA.
-static GLuint loadTexture(const std::string& filename) {
-    std::ifstream file(filename.c_str(), std::ios::binary);
-    if (!file) return 0;
-
-    unsigned char header[18];
-    if (!readBytes(file, header, sizeof(header))) return 0;
-
-    unsigned int width = header[12] | (header[13] << 8);
-    unsigned int height = header[14] | (header[15] << 8);
-
-    // Only accept the exact simple format produced by the converter.
-    if (header[0] != 0 || header[1] != 0 || header[2] != 2
-        || header[16] != 32 || header[17] != 8
-        || width == 0 || height == 0
-        || width > 2048 || height > 2048)
-        return 0;
-
-    GLint supportedSize = 0;
-    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &supportedSize);
-    if (width > (unsigned int)supportedSize
-        || height > (unsigned int)supportedSize)
-        return 0;
-
-    std::vector<unsigned char> pixels(
-        (std::size_t)width * height * 4
-    );
-
-    if (!readBytes(file, &pixels[0], pixels.size())) return 0;
-
-    // Convert BGRA from TGA into RGBA for OpenGL 1.1.
-    for (std::size_t i = 0; i < pixels.size(); i += 4)
-        std::swap(pixels[i], pixels[i+2]);
-
-    GLuint texture = 0;
-    glGenTextures(1, &texture);
-    if (!texture) return 0;
-
-    glBindTexture(GL_TEXTURE_2D, texture);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-
-    // Separate distance LOD textures are already supplied.
-    // This prototype does not create an additional mipmap chain.
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
-
-    // Clear prior errors so this upload's result can be checked.
-    while (glGetError() != GL_NO_ERROR) {}
-
-    glTexImage2D(
-        GL_TEXTURE_2D, 0, GL_RGBA,
-        width, height, 0,
-        GL_RGBA, GL_UNSIGNED_BYTE, &pixels[0]
-    );
-
-    if (glGetError() != GL_NO_ERROR) {
-        glDeleteTextures(1, &texture);
-        return 0;
-    }
-
-    return texture;
-}
 
 
 // Initialize assets and the filename-based terrain/vegetation mapping.
@@ -259,7 +120,8 @@ bool initialize(const std::string& folder, std::string& error) {
             }
 
             std::string path = joinPath(folder, line);
-            asset.texture[texture] = loadTexture(path);
+            asset.texture[texture] =
+                loadTexture(path, TEXTURE_CUTOUT);
 
             if (!asset.texture[texture]) {
                 error = "Cannot load vegetation texture:\n" + path;
@@ -340,7 +202,19 @@ std::string filenameForTerrain(const std::string& terrainFilename) {
 }
 
 
-// Approximate resident placement memory.
+Data::Data()
+    : xmin(0), ymax(0),
+      buffer(VERTEX_BUFFER),
+      bufferPlants(0), bufferCards(0), bufferDensity(0) {}
+
+Data::~Data() {
+    // The loader thread also deletes tiles, but never one with a buffer.
+    if (!buffer.empty())
+        bufferTotal -= buffer.bytes();
+}
+
+// Memory of the placements. Plants in graphics memory have a limit of their
+// own and are not included.
 std::size_t Data::bytes() const {
     std::size_t total = sizeof(Data) + cells.capacity() * sizeof(Cell);
     for (std::size_t i = 0; i < cells.size(); ++i)
@@ -483,6 +357,21 @@ Data* load(const std::string& filename, bool (*cancelled)()) {
         return 0;
     }
 
+    // Bounds of the whole tile, for quick rejection.
+    Cell& all = data->bounds;
+    all.xmin = all.ymin = all.zmin = std::numeric_limits<double>::max();
+    all.xmax = all.ymax = all.zmax = -all.xmin;
+
+    for (std::size_t i = 0; i < data->cells.size(); ++i) {
+        const Cell& cell = data->cells[i];
+        all.xmin = std::min(all.xmin, cell.xmin);
+        all.xmax = std::max(all.xmax, cell.xmax);
+        all.ymin = std::min(all.ymin, cell.ymin);
+        all.ymax = std::max(all.ymax, cell.ymax);
+        all.zmin = std::min(all.zmin, cell.zmin);
+        all.zmax = std::max(all.zmax, cell.zmax);
+    }
+
     return data;
 }
 
@@ -511,6 +400,10 @@ void setRenderSettings(int lod, int cards, int density) {
     densityDivisor = std::max(1, std::min(16, density));
 }
 
+void setBufferLimit(std::size_t bytes) {
+    bufferLimit = bytes;
+}
+
 static unsigned int placementHash(const Plant& plant) {
     unsigned int hash = 2166136261u;
     const unsigned int values[] = {
@@ -525,19 +418,26 @@ static unsigned int placementHash(const Plant& plant) {
     return hash;
 }
 
+// Plants left out by the density setting. Always the same ones.
+static bool plantShown(const Plant& plant) {
+    return densityDivisor <= 1
+        || placementHash(plant) % densityDivisor == 0;
+}
+
 // Clear frame data while retaining allocated capacity.
 void beginFrame() {
     drawnPlants = 0;
-    candidates.clear();
+    bufferBuilt = false;
+    bufferedTiles.clear();
 
     for (std::size_t i = 0; i < batches.size(); ++i)
         batches[i].clear();
 }
 
-// Append one vertical card to its texture batch.
-// directionX/directionZ define the card's horizontal right direction.
-static void appendCard(
-    std::vector<BillboardVertex>& batch,
+// Write one vertical card. directionX/directionZ is its horizontal right
+// direction.
+static void writeCard(
+    BillboardVertex* vertices,
     const Asset& asset,
     const Plant& plant,
     double x, double y, double z,
@@ -547,141 +447,254 @@ static void appendCard(
     double height = asset.height * plant.heightScale;
 
     double left = -asset.pivotU * width;
-    double right = (1-asset.pivotU) * width;
+    double right = (1 - asset.pivotU) * width;
     double bottom = -asset.pivotV * height;
-    double top = (1-asset.pivotV) * height;
+    double top = (1 - asset.pivotV) * height;
 
-    double offsets[4] = { left, right, right, left };
-    double elevations[4] = { bottom, bottom, top, top };
-    float u[4] = { 0, 1, 1, 0 };
-    float v[4] = { 0, 0, 1, 1 };
+    const double offsets[4] = { left, right, right, left };
+    const double elevations[4] = { bottom, bottom, top, top };
+    const short u[4] = { 0, 1, 1, 0 };
+    const short v[4] = { 0, 0, 1, 1 };
+
+    unsigned char tint = (unsigned char)(
+        std::max(0.0f, std::min(1.0f, plant.tint)) * 255.0f + 0.5f
+    );
 
     for (int i = 0; i < 4; ++i) {
-        BillboardVertex vertex;
+        BillboardVertex& vertex = vertices[i];
         vertex.x = (float)(x + directionX * offsets[i]);
         vertex.y = (float)(y + elevations[i]);
         vertex.z = (float)(z + directionZ * offsets[i]);
         vertex.u = u[i];
         vertex.v = v[i];
-        vertex.r = vertex.g = vertex.b = plant.tint;
-        batch.push_back(vertex);
+        vertex.r = vertex.g = vertex.b = tint;
+        vertex.a = 255;
     }
 }
 
-// Collect vegetation candidates from visible cells.
-//
-// Budget selection is deferred until draw(), after every loaded tile has
-// contributed candidates. This prevents early tiles from consuming the
-// whole budget before nearer vegetation in later tiles is considered.
-void collect(
-    const Data* data,
-    double cameraX, double cameraY, double cameraZ,
-    double originX, double originY, double originZ,
-    const double planes[6][4],
-    double cameraYaw,
-    double cameraPitch
-) {
-    if (!enabled || !data) return;
+// Horizontal directions of a plant's cards, 45 degrees apart.
+static void cardDirections(const Plant& plant, double directions[4][2]) {
+    const double half = 0.70710678118654752;
+    double c = std::cos(plant.yaw);
+    double s = std::sin(plant.yaw);
 
-    (void)planes;
-    (void)cameraYaw;
-    (void)cameraPitch;
+    directions[0][0] = c;
+    directions[0][1] = s;
+    directions[1][0] = (c - s) * half;
+    directions[1][1] = (s + c) * half;
+    directions[2][0] = -s;
+    directions[2][1] = c;
+    directions[3][0] = (-s - c) * half;
+    directions[3][1] = (c - s) * half;
+}
+
+// Prepare a tile's plants in graphics memory, grouped first by card and
+// then by asset, so that every group can be drawn with one call. Returns
+// false when the tile has to be drawn from ordinary memory.
+static bool prepareBuffer(Data& data) {
+    if (!data.buffer.empty()
+        && data.bufferCards == billboardCount
+        && data.bufferDensity == densityDivisor) {
+        return true;
+    }
+
+    if (!buffersSupported())
+        return false;
+
+    if (!data.buffer.empty()) {
+        bufferTotal -= data.buffer.bytes();
+        data.buffer.release();
+    }
+
+    if (bufferBuilt)
+        return false;
+
+    // Count the plants only when the density setting has changed.
+    if (data.bufferDensity != densityDivisor) {
+        data.counts.assign(assets.size(), 0);
+        data.bufferPlants = 0;
+        data.bufferDensity = densityDivisor;
+
+        for (std::size_t i = 0; i < data.cells.size(); ++i) {
+            const std::vector<Plant>& plants = data.cells[i].plants;
+            for (std::size_t j = 0; j < plants.size(); ++j) {
+                if (plantShown(plants[j])) {
+                    ++data.counts[plants[j].asset];
+                    ++data.bufferPlants;
+                }
+            }
+        }
+    }
+
+    const unsigned int total = data.bufferPlants;
+    const std::size_t bytes = (std::size_t)total * billboardCount * 4
+        * sizeof(BillboardVertex);
+
+    if (total == 0 || bufferTotal + bytes > bufferLimit)
+        return false;
+
+    data.runs.clear();
+    std::vector<unsigned int> next(assets.size(), 0);
+    unsigned int first = 0;
+
+    for (std::size_t asset = 0; asset < assets.size(); ++asset) {
+        next[asset] = first;
+        if (data.counts[asset]) {
+            PlantRun run;
+            run.asset = (unsigned int)asset;
+            run.first = first;
+            run.count = data.counts[asset];
+            data.runs.push_back(run);
+        }
+        first += data.counts[asset];
+    }
+
+    std::vector<BillboardVertex> vertices(
+        (std::size_t)total * billboardCount * 4
+    );
+
+    for (std::size_t i = 0; i < data.cells.size(); ++i) {
+        const std::vector<Plant>& plants = data.cells[i].plants;
+        for (std::size_t j = 0; j < plants.size(); ++j) {
+            const Plant& plant = plants[j];
+            if (!plantShown(plant))
+                continue;
+
+            unsigned int position = next[plant.asset]++;
+            double directions[4][2];
+            cardDirections(plant, directions);
+
+            for (int card = 0; card < billboardCount; ++card) {
+                writeCard(
+                    &vertices[((std::size_t)card * total + position) * 4],
+                    assets[plant.asset],
+                    plant,
+                    plant.east,
+                    plant.elevation - data.bounds.ymin,
+                    plant.south,
+                    directions[card][0], directions[card][1]
+                );
+            }
+        }
+    }
+
+    bufferBuilt = true;
+    if (!data.buffer.upload(&vertices[0], bytes)) {
+        bufferLimit = bufferTotal; // The graphics card is full.
+        return false;
+    }
+
+    bufferTotal += bytes;
+    data.bufferCards = billboardCount;
+    return true;
+}
+
+// Box of a cell or a tile relative to the camera.
+static void relativeBounds(
+    const Cell& cell,
+    const View& view,
+    double minimum[3],
+    double maximum[3]
+) {
+    minimum[0] = cell.xmin - view.easting;
+    maximum[0] = cell.xmax - view.easting;
+    minimum[1] = cell.ymin - view.elevation;
+    maximum[1] = cell.ymax - view.elevation;
+    minimum[2] = cell.zmin + view.northing;
+    maximum[2] = cell.zmax + view.northing;
+}
+
+void collect(Data* data, const View& view) {
+    if (!enabled || !data || data->cells.empty())
+        return;
+
+    double minimum[3], maximum[3];
+    relativeBounds(data->bounds, view, minimum, maximum);
+
+    if (!visibleBox(minimum, maximum, view.planes))
+        return;
+
+    const double x = data->xmin - view.easting;
+    const double z = view.northing - data->ymax;
+
+    // When every plant of the tile uses the simplest pictures, the whole
+    // tile can be drawn as it is in graphics memory.
+    bool simplest = minimumLOD == 2
+        || boxDistanceSquared(minimum, maximum)
+            >= THIRD_LOD_DISTANCE * THIRD_LOD_DISTANCE;
+
+    if (simplest && prepareBuffer(*data)) {
+        BufferedTile tile;
+        tile.data = data;
+        tile.x = x;
+        tile.y = data->bounds.ymin - view.elevation;
+        tile.z = z;
+        bufferedTiles.push_back(tile);
+        drawnPlants += data->bufferPlants;
+        return;
+    }
 
     for (std::size_t i = 0; i < data->cells.size(); ++i) {
         const Cell& cell = data->cells[i];
+        relativeBounds(cell, view, minimum, maximum);
+
+        if (!visibleBox(minimum, maximum, view.planes))
+            continue;
 
         for (std::size_t j = 0; j < cell.plants.size(); ++j) {
             const Plant& plant = cell.plants[j];
-            if (densityDivisor > 1
-                && placementHash(plant) % densityDivisor != 0)
+            if (!plantShown(plant))
                 continue;
 
             const Asset& asset = assets[plant.asset];
-            double x =
-                data->xmin + plant.east - originX - cameraX;
-            double y =
-                plant.elevation - originZ - cameraY;
-            double z =
-                originY - data->ymax + plant.south - cameraZ;
-
-            double width = asset.width * plant.widthScale;
-            double height = asset.height * plant.heightScale;
-
-            double centerY =
-                y + (0.5 - asset.pivotV) * height;
-
+            double plantX = x + plant.east;
+            double plantY = plant.elevation - view.elevation;
+            double plantZ = z + plant.south;
+            double centerY = plantY
+                + (0.5 - asset.pivotV) * asset.height * plant.heightScale;
             double distanceSquared =
-                x*x + centerY*centerY + z*z;
+                plantX * plantX + centerY * centerY + plantZ * plantZ;
 
-            PlantCandidate candidate;
-            candidate.plant = &plant;
-            candidate.x = x;
-            candidate.y = y;
-            candidate.z = z;
-            candidate.distance = std::sqrt(distanceSquared);
+            int lod = 2;
+            if (distanceSquared < SECOND_LOD_DISTANCE * SECOND_LOD_DISTANCE)
+                lod = 0;
+            else if (distanceSquared
+                     < THIRD_LOD_DISTANCE * THIRD_LOD_DISTANCE)
+                lod = 1;
+            lod = std::max(lod, minimumLOD);
 
-            candidates.push_back(candidate);
+            std::size_t slot =
+                plant.asset * TEXTURES_PER_ASSET + lod * 4;
+            double directions[4][2];
+            cardDirections(plant, directions);
+
+            for (int card = 0; card < billboardCount; ++card) {
+                std::vector<BillboardVertex>& batch = batches[slot + card];
+                batch.resize(batch.size() + 4);
+                writeCard(
+                    &batch[batch.size() - 4],
+                    asset, plant,
+                    plantX, plantY, plantZ,
+                    directions[card][0], directions[card][1]
+                );
+            }
+
+            ++drawnPlants;
         }
     }
 }
 
-// Build texture-grouped geometry for every visible plant.
-static void buildSelectedBatches() {
-    std::size_t selectedCount = candidates.size();
-
-    if (selectedCount == 0) return;
-
-    // Keep near-first order for stable rendering and diagnostics.
-    std::sort(
-        candidates.begin(),
-        candidates.begin() + selectedCount,
-        nearerPlant
-    );
-
-    for (std::size_t i = 0; i < selectedCount; ++i) {
-        const PlantCandidate& candidate = candidates[i];
-        const Plant& plant = *candidate.plant;
-        const Asset& asset = assets[plant.asset];
-
-        int lod = candidate.distance < 60
-            ? 0
-            : (candidate.distance < 150 ? 1 : 2);
-
-        lod = std::max(lod, minimumLOD);
-
-        std::size_t firstTexture =
-            plant.asset * TEXTURES_PER_ASSET;
-
-        std::size_t slot = firstTexture + lod * 4;
-        const double cardAngles[4] = {
-            plant.yaw,
-            plant.yaw + 0.7853981634,
-            plant.yaw + 1.5707963268,
-            plant.yaw + 2.3561944902,
-        };
-
-        for (int card = 0; card < billboardCount; ++card) {
-            appendCard(
-                batches[slot + card],
-                asset,
-                plant,
-                candidate.x, candidate.y, candidate.z,
-                std::cos(cardAngles[card]),
-                std::sin(cardAngles[card])
-            );
-        }
-    }
-
-    drawnPlants = (unsigned long)selectedCount;
+// Tell OpenGL where the card vertices start.
+static void useVertices(const char* start) {
+    const GLsizei stride = sizeof(BillboardVertex);
+    glVertexPointer(3, GL_FLOAT, stride, start);
+    glTexCoordPointer(2, GL_SHORT, stride, start + 12);
+    glColorPointer(4, GL_UNSIGNED_BYTE, stride, start + 16);
 }
 
-
-// Draw batches with alpha testing, then restore terrain/overlay state.
+// Draw the collected plants with alpha testing, then restore the state.
 void draw() {
     if (!enabled) return;
-
-    // Apply the global nearest-first budget before submitting geometry.
-    buildSelectedBatches();
 
     glPushAttrib(
         GL_ENABLE_BIT | GL_TEXTURE_BIT | GL_COLOR_BUFFER_BIT
@@ -708,26 +721,46 @@ void draw() {
     glEnableClientState(GL_TEXTURE_COORD_ARRAY);
     glEnableClientState(GL_COLOR_ARRAY);
 
+    // Near plants, from ordinary memory.
     for (std::size_t i = 0; i < batches.size(); ++i) {
-        std::vector<BillboardVertex>& batch = batches[i];
+        const std::vector<BillboardVertex>& batch = batches[i];
         if (batch.empty()) continue;
 
-        GLuint texture =
-            assets[i / TEXTURES_PER_ASSET]
-                .texture[i % TEXTURES_PER_ASSET];
-        glBindTexture(GL_TEXTURE_2D, texture);
-
-        glVertexPointer(
-            3, GL_FLOAT, sizeof(BillboardVertex), &batch[0].x
+        glBindTexture(
+            GL_TEXTURE_2D,
+            assets[i / TEXTURES_PER_ASSET].texture[i % TEXTURES_PER_ASSET]
         );
-        glTexCoordPointer(
-            2, GL_FLOAT, sizeof(BillboardVertex), &batch[0].u
-        );
-        glColorPointer(
-            3, GL_FLOAT, sizeof(BillboardVertex), &batch[0].r
-        );
-
+        useVertices((const char*)&batch[0]);
         glDrawArrays(GL_QUADS, 0, (GLsizei)batch.size());
+    }
+
+    // Far tiles, from graphics memory.
+    for (std::size_t i = 0; i < bufferedTiles.size(); ++i) {
+        const BufferedTile& tile = bufferedTiles[i];
+        const Data& data = *tile.data;
+
+        data.buffer.bind();
+        useVertices(0);
+        glPushMatrix();
+        glTranslated(tile.x, tile.y, tile.z);
+
+        for (std::size_t j = 0; j < data.runs.size(); ++j) {
+            const PlantRun& run = data.runs[j];
+
+            for (int card = 0; card < data.bufferCards; ++card) {
+                glBindTexture(
+                    GL_TEXTURE_2D, assets[run.asset].texture[8 + card]
+                );
+                glDrawArrays(
+                    GL_QUADS,
+                    (card * data.bufferPlants + run.first) * 4,
+                    run.count * 4
+                );
+            }
+        }
+
+        glPopMatrix();
+        data.buffer.unbind();
     }
 
     glPopClientAttrib();
@@ -743,7 +776,7 @@ void shutdown() {
             if (assets[i].texture[j])
                 glDeleteTextures(1, &assets[i].texture[j]);
 
-    candidates.clear();
+    bufferedTiles.clear();
 
     assets.clear();
     tileFiles.clear();
