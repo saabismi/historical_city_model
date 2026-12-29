@@ -66,6 +66,14 @@ PLANT_BANDS = 8
 PLANT_OVERSAMPLING = 2       # Pictures are drawn larger and then averaged.
 PLANT_CELL = 25.0
 
+# The drivable car, with the same size as in the Godot viewer.
+CAR_MODEL = "models/VasaPB3_SF.glb"
+CAR_FILE = "car/vasa.car"
+CAR_SCALE = 0.54
+CAR_WHEEL = "St\u00e5l"      # Part of the names of the wheels.
+CAR_DETAIL = 0.003           # Metres. Smaller shapes are simplified.
+CAR_WINDOW_COLOUR = (0.72, 0.76, 0.82)
+
 COMPONENTS = {5120: "i1", 5121: "u1", 5122: "<i2", 5123: "<u2",
               5125: "<u4", 5126: "<f4"}
 WIDTHS = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}
@@ -82,7 +90,8 @@ class ConversionError(Exception):
 class Part:
     """Triangles of one material. The arrays hold three corners per triangle."""
 
-    def __init__(self, positions, normals, uvs, material):
+    def __init__(self, positions, normals, uvs, material, node=""):
+        self.node = node
         self.positions = positions
         self.normals = normals
         self.uvs = uvs
@@ -92,11 +101,12 @@ class Part:
 class Material:
     """Picture file or None, colour multiplier, and use of the alpha channel."""
 
-    def __init__(self, name, image, colour, cutout):
+    def __init__(self, name, image, colour, cutout, glow=None):
         self.name = name
         self.image = image
         self.colour = colour
         self.cutout = cutout
+        self.glow = glow     # Colour of a lamp, or None.
 
     def key(self):
         return (str(self.image), self.colour, self.cutout)
@@ -165,7 +175,9 @@ def read_gltf(path, use_nodes=True):
             image = (path.parent / unquote(uri)).resolve()
         return Material(
             info.get("name", "material"), image, colour,
-            info.get("alphaMode", "OPAQUE") != "OPAQUE")
+            info.get("alphaMode", "OPAQUE") != "OPAQUE",
+            tuple(srgb(v) for v in info["emissiveFactor"])
+            if any(info.get("emissiveFactor", ())) else None)
 
     def matrix(node):
         if "matrix" in node:
@@ -189,13 +201,13 @@ def read_gltf(path, use_nodes=True):
             node = document["nodes"][index]
             transform = parent @ matrix(node)
             if "mesh" in node:
-                placed.append((node["mesh"], transform))
+                placed.append((node["mesh"], transform, node.get("name", "")))
             waiting += [(i, transform) for i in node.get("children", [])]
     elif document.get("meshes"):
-        placed.append((0, np.eye(4)))
+        placed.append((0, np.eye(4), ""))
 
     parts = []
-    for mesh, transform in placed:
+    for mesh, transform, name in placed:
         for primitive in document["meshes"][mesh]["primitives"]:
             if primitive.get("mode", 4) != 4:
                 continue
@@ -230,7 +242,7 @@ def read_gltf(path, use_nodes=True):
             good = (np.isfinite(points).all(1) & np.isfinite(uvs).all(1)
                     ).reshape(-1, 3).all(1).repeat(3)
             parts.append(Part(points[good], normals[good], uvs[good],
-                              material(primitive.get("material"))))
+                              material(primitive.get("material")), name))
     return parts
 
 
@@ -611,6 +623,111 @@ def write_models(path, signature, tile, origin, parts, textures, is_road):
     return counts
 
 
+# ---------------------------------------------------------------------------
+# The car
+# ---------------------------------------------------------------------------
+
+def join_corners(parts, step):
+    """Indexed vertices of a model. Points closer than step become one, and
+    triangles that vanish or repeat are left out."""
+    points = np.concatenate([p.positions for p in parts])
+    normals = np.concatenate([p.normals for p in parts])
+    colours = np.zeros((len(points), 4), "u1")
+    start = 0
+    for part in parts:
+        material = part.material
+        colour = material.glow or material.colour
+        if material.cutout and not material.glow:
+            colour = CAR_WINDOW_COLOUR
+        end = start + len(part.positions)
+        colours[start:end, :3] = np.round(np.clip(colour, 0, 1) * 255)
+        colours[start:end, 3] = 255
+        start = end
+
+    cells = np.round(points / step).astype("i8")
+    # Corners with clearly different normals stay apart, so edges stay sharp.
+    keys = np.concatenate(
+        [cells, np.round(normals * 3).astype("i8"), colours.astype("i8")], axis=1)
+    _, vertex, counts = np.unique(
+        keys, axis=0, return_inverse=True, return_counts=True)
+    vertex = vertex.ravel()
+
+    def average(values):
+        return np.stack([np.bincount(vertex, values[:, k]) / counts
+                         for k in range(3)], axis=1)
+
+    _, place = np.unique(cells, axis=0, return_inverse=True)
+    corners = np.sort(place.ravel().reshape(-1, 3), axis=1)
+    whole = ((corners[:, 0] != corners[:, 1]) & (corners[:, 1] != corners[:, 2]))
+    _, first = np.unique(corners, axis=0, return_index=True)
+    single = np.zeros(len(corners), bool)
+    single[first] = True
+
+    triangles = vertex.reshape(-1, 3)[whole & single]
+    used, triangles = np.unique(triangles, return_inverse=True)
+
+    result = np.zeros(len(used), [("position", "<f4", 3), ("normal", "<f4", 3),
+                                  ("colour", "u1", 4)])
+    result["position"] = average(points)[used]
+    normal = average(normals)[used]
+    result["normal"] = normal / np.maximum(
+        np.linalg.norm(normal, axis=1, keepdims=True), 1e-9)
+    result["colour"][triangles.ravel()] = colours[
+        np.flatnonzero((whole & single).repeat(3))]
+    return result, triangles.ravel()
+
+
+def write_car(model, output):
+    """The car of the Godot viewer: a body and four wheels that can turn.
+    The origin is on the ground in the middle of the rear axle, front at -z,
+    as in drivable_car.gd."""
+    parts = read_gltf(model)
+    for part in parts:
+        part.positions *= (-CAR_SCALE, CAR_SCALE, -CAR_SCALE)
+        part.normals *= (-1, 1, -1)
+
+    wheels = {}
+    for part in parts:
+        if CAR_WHEEL in part.node:
+            wheels.setdefault(part.node, []).append(part)
+    if len(wheels) != 4:
+        raise ConversionError(f"{model}: found {len(wheels)} wheels, expected 4")
+
+    placed = []
+    for wheel in wheels.values():
+        low = np.min([p.positions.min(0) for p in wheel], axis=0)
+        high = np.max([p.positions.max(0) for p in wheel], axis=0)
+        placed.append(((low + high) / 2, (high[1] - low[1]) / 2, wheel))
+    centres = np.array([w[0] for w in placed])
+    low, high = centres.min(0), centres.max(0)
+    ground = min(w[0][1] - w[1] for w in placed)
+    shift = np.array([-(low[0] + high[0]) / 2, -ground, -high[2]])
+
+    # Front left, front right, rear left, rear right.
+    middle = (low + high) / 2
+    placed.sort(key=lambda w: (w[0][2] > middle[2], w[0][0] > middle[0]))
+
+    body = [p for p in parts if CAR_WHEEL not in p.node]
+    groups = [(-shift, 0.0, body)] + placed
+    data = [struct.pack("<4s2f", b"CAR1", high[2] - low[2], high[0] - low[0])]
+    count = 0
+    for centre, radius, group in groups:
+        for part in group:
+            part.positions -= centre
+        vertices, indices = join_corners(group, CAR_DETAIL)
+        if len(vertices) > 65536:
+            raise ConversionError(f"{model}: the model has too many points")
+        at = centre + shift
+        data.append(struct.pack("<4f2I", *at, radius, len(vertices), len(indices)))
+        data += [vertices.tobytes(), indices.astype("<u2").tobytes()]
+        count += len(indices) // 3
+
+    path = output / CAR_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"".join(data))
+    print(f"Car: {count} triangles, {path}")
+
+
 class Converter:
     def __init__(self, options):
         self.options = options
@@ -694,6 +811,11 @@ class Converter:
         for name, path in self.landcoverer.manifest.get("species", {}).items():
             species[name] = (self.viewer / path[6:] if path.startswith("res://")
                              else self.landcoverer.folder / path)
+        car = self.viewer / CAR_MODEL
+        if car.is_file():
+            write_car(car, self.output)
+        else:
+            print(f"No car: {car} is missing")
         plants = Billboards(self.output, species, self.options.plant_size)
 
         print(f"Height grids of {len(self.tiles)} tiles")
@@ -1049,9 +1171,15 @@ def main():
     parser.add_argument(
         "--plant-size", type=int, default=256, choices=(128, 256, 512),
         help="height of the tree pictures (default 256)")
+    parser.add_argument(
+        "--car-only", action="store_true",
+        help="only add the car to a data folder made earlier")
     options = parser.parse_args()
 
     try:
+        if options.car_only:
+            write_car(options.viewer / CAR_MODEL, options.output)
+            return
         Converter(options).run()
     except (ConversionError, OSError) as error:
         sys.exit(f"Error: {error}")

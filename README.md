@@ -124,6 +124,11 @@ Every tree and plant model becomes a billboard: pictures from four directions in
 
 The converter needs `pip install numpy scipy pillow`.
 
+### Driving a car
+C puts the Vasa on the ground where you are (in orbit mode, at the orange cross) and gets you in. W and S accelerate and brake, S also reverses, A and D steer, dragging with the mouse turns the camera around the car and the wheel zooms. C gets you out again. The driving is the same as in tapio-ota-viewer: there is no suspension and there are no collisions.
+
+The converter makes the car from `models\VasaPB3_SF.glb` of tapio-ota-viewer. To add it to a data folder that was made earlier, run `python convert_wallroofer_tiles.py C:\path\to\tapio-ota-viewer --car-only`.
+
 ### How to build
 - Set up code::blocks 10.05 (for maximum ensurement that no modern libraries etc are used accidentally)
 - create win32 gui app (frame based)

@@ -40,6 +40,8 @@
 			<Add library="opengl32" />
 			<Add library="winmm" />
 		</Linker>
+		<Unit filename="car.cpp" />
+		<Unit filename="car.h" />
 		<Unit filename="common.cpp" />
 		<Unit filename="common.h" />
 		<Unit filename="main.cpp" />

@@ -85,6 +85,7 @@ bool Layer::initialize(const std::string& folder, std::string& error) {
 
     textures.assign(count, 0);
     transparentTextures.assign(count, false);
+    drivableMaterials.assign(count, true);
 
     for (unsigned int i = 0; i < count; ++i) {
         unsigned int identifier;
@@ -98,6 +99,14 @@ bool Layer::initialize(const std::string& folder, std::string& error) {
             error = "Invalid " + name + " material record.";
             shutdown();
             return false;
+        }
+
+        const char* const notGround[] = {
+            "water", "wire", "pole", "insulator", "pipe", "reflector"
+        };
+        for (int j = 0; j < 6; ++j) {
+            if (materialName.find(notGround[j]) != std::string::npos)
+                drivableMaterials[i] = false;
         }
 
         std::string filename = joinPath(folder, relative);
@@ -175,6 +184,7 @@ void Layer::shutdown() {
 
     textures.clear();
     transparentTextures.clear();
+    drivableMaterials.clear();
     tileFiles.clear();
 }
 
@@ -510,6 +520,11 @@ void Layer::render(const Data* data, const View& view) {
 // ---------------------------------------------------------------------------
 // Diagnostics
 // ---------------------------------------------------------------------------
+
+bool Layer::drivable(unsigned int material) const {
+    return material >= drivableMaterials.size()
+        || drivableMaterials[material];
+}
 
 unsigned int Layer::indexedTileCount() const {
     return (unsigned int)tileFiles.size();

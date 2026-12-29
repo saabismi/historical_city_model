@@ -1,3 +1,4 @@
+#include "car.h"
 #include "common.h"
 #include "models.h"
 #include "settings.h"
@@ -207,6 +208,7 @@ struct Request {
     int tile;
     int lod;
     bool details;
+    bool drive; // Only the ground for the car.
 };
 
 struct Result {
@@ -218,7 +220,18 @@ struct Result {
     models::Data* structures;
     models::Data* roadsData;
     GroundData* groundData;
+
+    bool drive;
+    car::Ground* driveGround;
 };
+
+// The ground near the car. The drawn geometry can't be used for it, because
+// it is in graphics memory.
+struct DriveTile {
+    car::Ground* ground; // Null while loading, or if it cannot be loaded.
+    int lod;             // The one asked for last.
+};
+std::map<int, DriveTile> driveTiles;
 
 models::Layer buildings(models::BUILDINGS);
 models::Layer roads(models::ROADS);
@@ -815,6 +828,60 @@ bool loadIndex(const std::string& folder) {
 // Background loading
 // ---------------------------------------------------------------------------
 
+// Read the terrain and the roads of a tile for the car.
+car::Ground* loadDriveGround(const Tile& tile, int lod) {
+    Mesh* mesh = loadTerrain(tile.filename, lod);
+    if (!mesh)
+        return 0;
+
+    car::Ground* ground = new car::Ground(
+        tile.xmax - tile.xmin, tile.ymax - tile.ymin
+    );
+
+    for (size_t i = 0; i + 2 < mesh->indices.size(); i += 3) {
+        ground->add(
+            &mesh->vertices[mesh->indices[i]].x,
+            &mesh->vertices[mesh->indices[i + 1]].x,
+            &mesh->vertices[mesh->indices[i + 2]].x
+        );
+    }
+    delete mesh;
+
+    models::Data* data =
+        roads.load(tile.roadFilename, false, loaderShouldStop);
+
+    for (size_t i = 0; data && i < data->items.size(); ++i) {
+        const models::Item& item = data->items[i];
+        const float offset[3] = {
+            (float)(item.easting - tile.xmin),
+            (float)(item.elevation - originZ),
+            (float)(tile.ymax - item.northing)
+        };
+
+        for (unsigned int j = 0; j < item.groupCount; ++j) {
+            const models::Group& group = data->groups[item.firstGroup + j];
+            if (!roads.drivable(group.material))
+                continue;
+
+            for (unsigned int k = 0; k < group.count; k += 3) {
+                float corners[3][3];
+                for (int corner = 0; corner < 3; ++corner) {
+                    const models::Vertex& vertex =
+                        data->vertices[group.first + k + corner];
+                    corners[corner][0] = vertex.x + offset[0];
+                    corners[corner][1] = vertex.y + offset[1];
+                    corners[corner][2] = vertex.z + offset[2];
+                }
+                ground->add(corners[0], corners[1], corners[2]);
+            }
+        }
+    }
+    delete data;
+
+    ground->finish();
+    return ground;
+}
+
 // Load terrain plus any vegetation/buildings mapped to that terrain tile.
 // A missing building mapping is normal for the 100-building sample.
 DWORD WINAPI loaderMain(void*) {
@@ -839,6 +906,20 @@ DWORD WINAPI loaderMain(void*) {
 
         if (!available)
             continue;
+
+        if (request.drive) {
+            Result result = Result();
+            result.tile = request.tile;
+            result.lod = request.lod;
+            result.drive = true;
+            result.driveGround =
+                loadDriveGround(tiles[request.tile], request.lod);
+
+            EnterCriticalSection(&loaderLock);
+            results.push_back(result);
+            LeaveCriticalSection(&loaderLock);
+            continue;
+        }
 
         Mesh* mesh = loadTerrain(
             tiles[request.tile].filename,
@@ -889,7 +970,7 @@ DWORD WINAPI loaderMain(void*) {
             break;
         }
 
-        Result result;
+        Result result = Result();
         result.tile = request.tile;
         result.lod = request.lod;
         result.details = request.details;
@@ -908,23 +989,97 @@ DWORD WINAPI loaderMain(void*) {
     return 0;
 }
 
-// Horizontal distance to a terrain tile's rectangular footprint.
-double tileDistance(const Tile& tile) {
+// Horizontal distance from a point to a terrain tile's rectangle.
+double tileDistance(const Tile& tile, double x, double z) {
     double x0 = tile.xmin - originX;
     double x1 = tile.xmax - originX;
     double z0 = originY - tile.ymax;
     double z1 = originY - tile.ymin;
 
     double dx = std::max(
-        x0 - camera.x,
-        std::max(0.0, camera.x - x1)
+        x0 - x,
+        std::max(0.0, x - x1)
     );
     double dz = std::max(
-        z0 - camera.z,
-        std::max(0.0, camera.z - z1)
+        z0 - z,
+        std::max(0.0, z - z1)
     );
 
     return std::sqrt(dx*dx + dz*dz);
+}
+
+double tileDistance(const Tile& tile) {
+    return tileDistance(tile, camera.x, camera.z);
+}
+
+// Keep the ground around the car loaded, before the tiles that are drawn.
+void updateDriveTiles() {
+    const double loadDistance = 60;
+    const double dropDistance = 120;
+
+    std::map<int, DriveTile>::iterator item = driveTiles.begin();
+    while (item != driveTiles.end()) {
+        if (!car::driving
+            || tileDistance(tiles[item->first], car::x, car::z)
+                > dropDistance) {
+            delete item->second.ground;
+            driveTiles.erase(item++);
+        } else {
+            ++item;
+        }
+    }
+
+    if (!car::driving)
+        return;
+
+    // The same level as is drawn next to the camera.
+    const int lod = exactTerrain ? std::max(0, lodBias - 2) : lodBias;
+
+    for (size_t i = 0; i < tiles.size(); ++i) {
+        const double distance = tileDistance(tiles[i], car::x, car::z);
+        if (distance > loadDistance)
+            continue;
+
+        item = driveTiles.find((int)i);
+        if (item != driveTiles.end() && item->second.lod == lod)
+            continue;
+
+        if (item == driveTiles.end()) {
+            DriveTile added = { 0, lod };
+            driveTiles[(int)i] = added;
+        } else {
+            item->second.lod = lod;
+        }
+
+        Request request = { (int)i, lod, false, true };
+        EnterCriticalSection(&loaderLock);
+        // The tile under the car first.
+        requests.insert(
+            distance > 0 ? requests.end() : requests.begin(), request
+        );
+        LeaveCriticalSection(&loaderLock);
+        SetEvent(loaderEvent);
+    }
+}
+
+// Looks down from a little above y, so that a car can be both on a bridge
+// and under it.
+bool groundHeight(double x, double y, double z, double& result) {
+    std::map<int, DriveTile>::const_iterator item;
+    for (item = driveTiles.begin(); item != driveTiles.end(); ++item) {
+        const Tile& tile = tiles[item->first];
+        if (item->second.ground
+            && tileDistance(tile, x, z) == 0
+            && item->second.ground->height(
+                x - (tile.xmin - originX),
+                z - (originY - tile.ymax),
+                y + 1.5,
+                result
+            )) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // True when every data file indexed for this terrain tile is loaded.
@@ -983,6 +1138,19 @@ void updateStreaming() {
     for (size_t i = 0; i < completed.size(); ++i) {
         Result& result = completed[i];
         Tile& tile = tiles[result.tile];
+
+        if (result.drive) {
+            std::map<int, DriveTile>::iterator found =
+                driveTiles.find(result.tile);
+            if (found != driveTiles.end()
+                && found->second.lod == result.lod) {
+                delete found->second.ground;
+                found->second.ground = result.driveGround;
+            } else {
+                delete result.driveGround;
+            }
+            continue;
+        }
 
         tile.pending = false;
 
@@ -1176,6 +1344,7 @@ void updateStreaming() {
         request.tile = best;
         request.lod = tiles[best].wantedLOD;
         request.details = tiles[best].wantedDetails;
+        request.drive = false;
 
         tiles[best].pending = true;
         requests.push_back(request);
@@ -1268,7 +1437,54 @@ void switchCamera() {
     }
 }
 
+// Get out. The camera stays where it is.
+void leaveCar() {
+    if (!car::driving)
+        return;
+    car::leave();
+    if (orbitMode) {
+        orbitDistance = 7;
+        target = camera + forwardVector() * orbitDistance;
+    }
+}
+
+// Put the car on the ground at the camera, or in orbit mode at the point
+// that the camera turns around.
+void enterCar() {
+    const Vec place = orbitMode ? target : camera;
+
+    for (size_t i = 0; i < tiles.size(); ++i) {
+        if (tileDistance(tiles[i], place.x, place.z) == 0) {
+            car::enter(place.x, place.y, place.z, yaw);
+            return;
+        }
+    }
+
+    MessageBoxA(
+        windowHandle,
+        "There is no ground here to drive on.",
+        "Car",
+        MB_OK | MB_ICONINFORMATION
+    );
+}
+
+void updateCar(double dt) {
+    const car::Controls controls = {
+        keys['W'], keys['S'], keys['A'], keys['D']
+    };
+    car::update(dt, controls, groundHeight);
+
+    double position[3];
+    car::placeCamera(groundHeight, position, yaw, pitch);
+    camera = Vec(position[0], position[1], position[2]);
+}
+
 void updateCamera(double dt) {
+    if (car::driving) {
+        updateCar(dt);
+        return;
+    }
+
     double speed = movementSpeed * dt;
 
     if (keys[VK_SHIFT])
@@ -1498,7 +1714,7 @@ void drawOverlay() {
     std::sprintf(
         line,
         "%s | %.0f FPS | %d tiles | %lu terrain triangles | %.1f MB cache",
-        orbitMode ? "Orbit" : "Flight",
+        car::driving ? "Car" : orbitMode ? "Orbit" : "Flight",
         fps,
         drawnTiles,
         drawnTriangles,
@@ -1506,7 +1722,15 @@ void drawOverlay() {
     );
     lines.push_back(line);
 
-    if (helpVisible) {
+    if (car::driving) {
+        std::sprintf(
+            line,
+            "C: leave the car  WASD: drive  Drag: look  Wheel: zoom  |  "
+            "%.0f km/h",
+            car::speedKmh()
+        );
+        lines.push_back(line);
+    } else if (helpVisible) {
         lines.push_back(
             "Tab: camera  F1: help  F2: wireframe  F3: vegetation  "
             "F4: buildings  F6: roads"
@@ -1521,7 +1745,10 @@ void drawOverlay() {
             "Orbit: left-drag rotate; right-drag pan; wheel zoom"
         );
         lines.push_back(
-            "Home: world view  F5: building sample  Esc: settings"
+            car::available()
+                ? "Home: world view  F5: building sample  C: drive a car  "
+                  "Esc: settings"
+                : "Home: world view  F5: building sample  Esc: settings"
         );
     }
 
@@ -1803,7 +2030,8 @@ void render() {
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
 
-    double nearPlane = 1.0;
+    // The camera can be close to the car and the ground.
+    double nearPlane = car::driving ? 0.5 : 1.0;
     double halfHeight =
         nearPlane * std::tan(60.0 * PI / 360.0);
     double halfWidth =
@@ -1971,6 +2199,8 @@ void render() {
     }
     roads.end();
 
+    car::render(camera.x, camera.y, camera.z, wireframe);
+
     // Opaque buildings must be drawn before alpha-tested plants.
     buildings.begin(wireframe, lighting);
     for (size_t i = 0; i < tiles.size(); ++i) {
@@ -1987,7 +2217,7 @@ void render() {
     vegetation::draw();
     useFog(false);
 
-    if (orbitMode) {
+    if (orbitMode && !car::driving) {
         glDisable(GL_LIGHTING);
         glColor3f(1, 0.5f, 0.1f);
 
@@ -2131,6 +2361,16 @@ LRESULT CALLBACK windowProc(
                 buildings.enabled =
                     !buildings.enabled;
 
+            if (wParam == 'C' && car::available()) {
+                if (car::driving)
+                    leaveCar();
+                else
+                    enterCar();
+            }
+
+            if (wParam == VK_F5 || wParam == VK_TAB || wParam == VK_HOME)
+                leaveCar();
+
             if (wParam == VK_F5)
                 focusBuildingSample();
 
@@ -2195,6 +2435,12 @@ LRESULT CALLBACK windowProc(
         mouseX = x;
         mouseY = y;
 
+        if (car::driving) {
+            if (leftDragging || rightDragging)
+                car::turnCamera(dx * 0.005, -dy * 0.005);
+            return 0;
+        }
+
         if ((!orbitMode && rightDragging)
             || (orbitMode && leftDragging)) {
             yaw += dx * 0.005;
@@ -2233,6 +2479,11 @@ LRESULT CALLBACK windowProc(
             selectedSetting = std::max(0, std::min(
                 settings::COUNT - 1, selectedSetting - (int)steps
             ));
+            return 0;
+        }
+
+        if (car::driving) {
+            car::zoomCamera(steps);
             return 0;
         }
 
@@ -2872,6 +3123,11 @@ int WINAPI WinMain(
         );
     }
 
+    // The car is optional, and it is made by convert_wallroofer_tiles.py.
+    car::initialize(
+        findDataFolder("tapiola2000", "car\\vasa.car") + "\\car\\vasa.car"
+    );
+
     // Start the worker only after the indexes and textures are ready.
     InitializeCriticalSection(&loaderLock);
 
@@ -2898,6 +3154,7 @@ int WINAPI WinMain(
 
         DeleteCriticalSection(&loaderLock);
 
+        car::shutdown();
         buildings.shutdown();
         roads.shutdown();
         vegetation::shutdown();
@@ -2956,6 +3213,7 @@ int WINAPI WinMain(
         dt = std::min(dt, 0.1);
 
         updateCamera(dt);
+        updateDriveTiles();
         updateStreaming();
         render();
 
@@ -3028,8 +3286,12 @@ int WINAPI WinMain(
         delete results[i].structures;
         delete results[i].roadsData;
         delete results[i].groundData;
-
+        delete results[i].driveGround;
     }
+
+    std::map<int, DriveTile>::iterator item;
+    for (item = driveTiles.begin(); item != driveTiles.end(); ++item)
+        delete item->second.ground;
 
     // Release all resident tile data.
     for (size_t i = 0; i < tiles.size(); ++i) {
@@ -3047,6 +3309,7 @@ int WINAPI WinMain(
     if (fontBase)
         glDeleteLists(fontBase, 256);
 
+    car::shutdown();
     vegetation::shutdown();
     buildings.shutdown();
     roads.shutdown();

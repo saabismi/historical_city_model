@@ -101,6 +101,9 @@ public:
     // Delete the textures while the OpenGL context still exists.
     void shutdown();
 
+    // False for water, wires and other things that a car cannot stand on.
+    bool drivable(unsigned int material) const;
+
     unsigned int indexedTileCount() const;
     long failedLoadCount();
 
@@ -121,7 +124,8 @@ private:
     std::vector<GLuint> textures;
     std::vector<bool> transparentTextures; // Nets and fences.
 
-    // Not changed after initialize(), so both threads may read it.
+    // Not changed after initialize(), so both threads may read these.
+    std::vector<bool> drivableMaterials;
     std::map<std::string, std::string> tileFiles;
 
     double maximumDistance;
