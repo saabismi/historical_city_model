@@ -47,6 +47,8 @@ static const Item items[COUNT] = {
         "% of view distance", 0, false, true, {100, 100, 100, 100, 100}},
     {"Roads up to", "RoadDistance", 25, 100, 25,
         "% of view distance", 0, false, true, {100, 100, 100, 100, 100}},
+    {"Small parts up to", "DetailDistance", 0, 2000, 50, " m", 0,
+        false, true, {100, 200, 300, 600, 2000}},
     {"Vegetation up to", "VegetationDistance", 25, 100, 25,
         "% of view distance", 0, false, true, {100, 100, 100, 100, 100}},
     {"Terrain detail", "TerrainDetail", 0, 3, 1, "", DETAILS, false, true,

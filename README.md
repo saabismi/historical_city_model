@@ -109,6 +109,21 @@ The viewer finds the generated data folders by itself. It looks next to the terr
 
 The start window has five graphics presets, from Very low to Ultra. Esc opens all graphics settings in the viewer. They are saved in `Historyviewer.ini` next to the program, or in the application data folder if the program's own folder is write protected. Delete the file to start over.
 
+### Using the tiles of wallroofer, roader and landcoverer
+`convert_wallroofer_tiles.py` turns the tiles that wallroofer, roader and landcoverer make for the Godot viewer tapio-ota-viewer into one data folder for Historyviewer:
+
+`python convert_wallroofer_tiles.py C:\path\to\tapio-ota-viewer`
+
+It reads the folders `tiles_roader`, `tiles_landcoverer` and `tiles_wallroofer`, the plant models in `tiles\species` and the ground textures in `textures`, and does not change them. The result goes to `Historyviewer\tapiola2000`, where the viewer finds it. If there are other data folders too, drop the folder you want on `Historyviewer.exe`.
+
+- `--roader`, `--landcoverer` and `--wallroofer` give another tile folder, for example a program's own output folder.
+- `--tiles=-8_8,-8_9` converts only some tiles, which is good for a quick test. The names are in roader's `manifest.json`.
+- `--texture-size` and `--plant-size` change the size of the textures and of the tree pictures.
+
+Every tree and plant model becomes a billboard: pictures from four directions in three sizes. The terrain gets the exact mesh for near tiles and four coarser grids for tiles farther away. Small parts such as drainpipes, window frames and road markings are drawn only near the camera, up to the distance "Small parts up to" in the graphics settings.
+
+The converter needs `pip install numpy scipy pillow`.
+
 ### How to build
 - Set up code::blocks 10.05 (for maximum ensurement that no modern libraries etc are used accidentally)
 - create win32 gui app (frame based)

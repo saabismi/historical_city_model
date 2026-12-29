@@ -80,7 +80,12 @@ enum TextureUse {
 };
 
 // Load an uncompressed 32-bit bottom-origin TGA. Returns 0 on failure.
-GLuint loadTexture(const std::string& filename, TextureUse use);
+// transparent tells afterwards if the picture has see-through pixels.
+GLuint loadTexture(
+    const std::string& filename,
+    TextureUse use,
+    bool* transparent = 0
+);
 
 // Delete a texture and set its number to 0.
 void deleteTexture(GLuint& texture);

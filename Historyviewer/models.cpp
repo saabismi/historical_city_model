@@ -18,6 +18,9 @@ const Format ROADS = {
 };
 
 static const unsigned int NO_MATERIAL = 0xFFFFFFFFu;
+
+// Category of small parts, such as drainpipes and window frames.
+static const unsigned int DETAIL_CATEGORY = 100;
 static const unsigned int UNKNOWN_MATERIAL = 0xFFFFFFFEu;
 
 // ---------------------------------------------------------------------------
@@ -50,6 +53,7 @@ Layer::Layer(const Format& layerFormat)
       drawnTriangles(0),
       format(layerFormat),
       maximumDistance(1200),
+      detailDistance(400),
       currentMaterial(UNKNOWN_MATERIAL),
       brightness(1),
       failedLoads(0) {}
@@ -80,6 +84,7 @@ bool Layer::initialize(const std::string& folder, std::string& error) {
     }
 
     textures.assign(count, 0);
+    transparentTextures.assign(count, false);
 
     for (unsigned int i = 0; i < count; ++i) {
         unsigned int identifier;
@@ -96,7 +101,9 @@ bool Layer::initialize(const std::string& folder, std::string& error) {
         }
 
         std::string filename = joinPath(folder, relative);
-        textures[i] = loadTexture(filename, TEXTURE_REPEATING);
+        bool transparent = false;
+        textures[i] = loadTexture(filename, TEXTURE_REPEATING, &transparent);
+        transparentTextures[i] = transparent;
 
         if (!textures[i]) {
             error = "Cannot load " + name + " texture:\n" + filename;
@@ -167,6 +174,7 @@ void Layer::shutdown() {
         deleteTexture(textures[i]);
 
     textures.clear();
+    transparentTextures.clear();
     tileFiles.clear();
 }
 
@@ -177,6 +185,7 @@ void Layer::shutdown() {
 bool Layer::readData(
     std::ifstream& file,
     Data& data,
+    bool details,
     bool (*cancelled)()
 ) {
     file.seekg(0, std::ios::end);
@@ -195,9 +204,11 @@ bool Layer::readData(
     }
 
     // Nearly all of the file is vertices. Reserving once avoids copies.
-    data.vertices.reserve(
-        std::min(fileBytes / sizeof(Vertex), format.maximumVertices)
-    );
+    if (details) {
+        data.vertices.reserve(
+            std::min(fileBytes / sizeof(Vertex), format.maximumVertices)
+        );
+    }
 
     for (unsigned int i = 0; i < itemCount; ++i) {
         if (cancelled())
@@ -238,10 +249,11 @@ bool Layer::readData(
         }
 
         item.firstGroup = (unsigned int)data.groups.size();
+        item.detail = item.groupCount > 0;
 
         for (unsigned int j = 0; j < item.groupCount; ++j) {
             Group group;
-            unsigned int category; // Wall, roof or floor. Not needed here.
+            unsigned int category; // Wall, roof, floor or small part.
 
             if (!readBytes(file, &category, 4)
                 || !readBytes(file, &group.material, 4)
@@ -253,6 +265,18 @@ bool Layer::readData(
             if (group.material != NO_MATERIAL
                 && group.material >= textures.size()) {
                 return false;
+            }
+
+            if (category != DETAIL_CATEGORY)
+                item.detail = false;
+
+            if (category == DETAIL_CATEGORY && !details) {
+                const std::streamoff bytes =
+                    (std::streamoff)group.count * sizeof(Vertex);
+                if (bytes > (std::streamoff)fileBytes)
+                    return false;
+                file.seekg(bytes, std::ios::cur);
+                continue;
             }
 
             // Limit the vertices of one file to protect a 32-bit process.
@@ -295,13 +319,20 @@ bool Layer::readData(
             data.groups.push_back(group);
         }
 
-        data.items.push_back(item);
+        item.groupCount =
+            (unsigned int)data.groups.size() - item.firstGroup;
+        if (item.groupCount > 0)
+            data.items.push_back(item);
     }
 
     return !cancelled();
 }
 
-Data* Layer::load(const std::string& filename, bool (*cancelled)()) {
+Data* Layer::load(
+    const std::string& filename,
+    bool details,
+    bool (*cancelled)()
+) {
     if (filename.empty() || cancelled())
         return 0;
 
@@ -310,7 +341,7 @@ Data* Layer::load(const std::string& filename, bool (*cancelled)()) {
     try {
         std::ifstream file(filename.c_str(), std::ios::binary);
 
-        if (file && readData(file, *data, cancelled))
+        if (file && readData(file, *data, details, cancelled))
             return data;
 
     } catch (...) {
@@ -335,6 +366,10 @@ void Layer::setMaximumDistance(double distance) {
     maximumDistance = std::max(1.0, distance);
 }
 
+void Layer::setDetailDistance(double distance) {
+    detailDistance = std::max(0.0, distance);
+}
+
 void Layer::begin(bool wireframe, bool lighting) {
     drawnItems = 0;
     drawnTriangles = 0;
@@ -349,6 +384,7 @@ void Layer::begin(bool wireframe, bool lighting) {
 
     glDisable(GL_BLEND);
     glDisable(GL_ALPHA_TEST);
+    glAlphaFunc(GL_GREATER, 0.5f);
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
 
@@ -384,6 +420,13 @@ void Layer::useMaterial(unsigned int material) {
     if (material == currentMaterial)
         return;
 
+    // Alpha testing slows down old graphics cards, so it is used only for
+    // the textures that need it.
+    if (material != NO_MATERIAL && transparentTextures[material])
+        glEnable(GL_ALPHA_TEST);
+    else
+        glDisable(GL_ALPHA_TEST);
+
     if (material == NO_MATERIAL) {
         glDisable(GL_TEXTURE_2D);
         glColor3f(
@@ -405,6 +448,7 @@ void Layer::render(const Data* data, const View& view) {
     }
 
     const double rangeSquared = maximumDistance * maximumDistance;
+    const double detailRange = std::min(maximumDistance, detailDistance);
     bool arraysReady = false;
 
     for (std::size_t i = 0; i < data->items.size(); ++i) {
@@ -423,7 +467,9 @@ void Layer::render(const Data* data, const View& view) {
         }
 
         if (!visibleBox(minimum, maximum, view.planes)
-            || boxDistanceSquared(minimum, maximum) > rangeSquared) {
+            || boxDistanceSquared(minimum, maximum)
+                > (item.detail ? detailRange * detailRange : rangeSquared)
+            || (item.detail && detailRange <= 0)) {
             continue;
         }
 

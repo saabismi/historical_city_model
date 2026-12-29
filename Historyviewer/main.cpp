@@ -154,6 +154,7 @@ struct GroundData {
 struct GroundMaterial {
     std::string id;
     GLuint texture;
+    float metres; // Width of one repeat.
 };
 
 // Each terrain tile may have vegetation and buildings, or neither.
@@ -181,6 +182,8 @@ struct Tile {
     Mesh* mesh;
     int loadedLOD;
     int wantedLOD;
+    bool loadedDetails; // Small parts of buildings and roads.
+    bool wantedDetails;
     bool pending;
     bool failed;
     int incompleteLoads; // Loads where an indexed data file was unreadable.
@@ -193,6 +196,8 @@ struct Tile {
           mesh(0),
           loadedLOD(-1),
           wantedLOD(-1),
+          loadedDetails(false),
+          wantedDetails(false),
           pending(false),
           failed(false),
           incompleteLoads(0) {}
@@ -201,11 +206,13 @@ struct Tile {
 struct Request {
     int tile;
     int lod;
+    bool details;
 };
 
 struct Result {
     int tile;
     int lod;
+    bool details;
     Mesh* mesh;
     vegetation::Data* plants;
     models::Data* structures;
@@ -258,6 +265,7 @@ double movementSpeed = 80;
 // Terrain index and shared map origin.
 std::vector<Tile> tiles;
 std::string terrainFolder;
+bool exactTerrain = false; // The first level of the tiles is a mesh.
 
 double originX = 0;
 double originY = 0;
@@ -267,6 +275,7 @@ double originZ = 0;
 double loadRadius = 650;
 double unloadRadius = 850;
 double farPlane = 2000;
+double detailDistance = 300;
 size_t memoryBudget = 96 * 1024 * 1024;
 int lodBias = 1;
 double cacheFullDistance = 1e100; // Farthest distance the cache has room for.
@@ -302,8 +311,10 @@ bool initializeGroundMaterials(const std::string& folder) {
     if (!file) return false;
 
     std::string line;
-    if (!readLine(file, line) || line != "GROUND_MATERIALS_V1")
+    if (!readLine(file, line)
+        || (line != "GROUND_MATERIALS_V1" && line != "GROUND_MATERIALS_V2"))
         return false;
+    const bool hasSizes = line == "GROUND_MATERIALS_V2";
 
     unsigned int count = 0;
     if (!(file >> count) || count == 0 || count > 256)
@@ -314,6 +325,9 @@ bool initializeGroundMaterials(const std::string& folder) {
         GroundMaterial material;
         std::string relative;
         if (!(file >> material.id >> relative))
+            return false;
+        material.metres = 20;
+        if (hasSizes && (!(file >> material.metres) || material.metres <= 0))
             return false;
         material.texture = common::loadTexture(
             common::joinPath(folder, relative),
@@ -464,7 +478,53 @@ void finishIndices(Mesh* mesh) {
     }
 }
 
-// Read one selected terrain LOD on the background thread.
+// Read the mesh in the beginning of a TRN2 file, or skip it if mesh is null.
+bool readTerrainMesh(std::ifstream& file, Mesh* mesh) {
+    unsigned int vertexCount, indexCount;
+
+    if (!readUInt(file, vertexCount) || !readUInt(file, indexCount)
+        || vertexCount == 0 || vertexCount > 1000000
+        || indexCount == 0 || indexCount > 6000000
+        || indexCount % 3 != 0) {
+        return false;
+    }
+
+    if (!mesh) {
+        file.seekg(
+            (std::streamoff)vertexCount * sizeof(Vertex)
+                + (std::streamoff)indexCount * 4,
+            std::ios::cur
+        );
+        return !!file;
+    }
+
+    mesh->vertices.resize(vertexCount);
+    mesh->indices.resize(indexCount);
+
+    if (!readBytes(file, &mesh->vertices[0], vertexCount * sizeof(Vertex))
+        || !readBytes(file, &mesh->indices[0], indexCount * 4)) {
+        return false;
+    }
+
+    for (unsigned int i = 0; i < vertexCount; ++i) {
+        const float* values = &mesh->vertices[i].x;
+        for (int k = 0; k < 6; ++k) {
+            if (!finiteFloat(values[k]))
+                return false;
+        }
+        mesh->vertices[i].y -= (float)originZ;
+    }
+
+    for (unsigned int i = 0; i < indexCount; ++i) {
+        if (mesh->indices[i] >= vertexCount)
+            return false;
+    }
+
+    return true;
+}
+
+// Read one selected terrain LOD on the background thread. TRN1 files have
+// only height grids. In TRN2 files the first level is a mesh.
 Mesh* loadTerrain(const std::string& filename, int requestedLOD) {
     if (loaderShouldStop()) return 0;
 
@@ -477,7 +537,8 @@ Mesh* loadTerrain(const std::string& filename, int requestedLOD) {
     float elevationBounds[2];
 
     if (!readBytes(file, magic, 4)
-        || std::string(magic, 4) != "TRN1"
+        || (std::string(magic, 4) != "TRN1"
+            && std::string(magic, 4) != "TRN2")
         || !readUInt(file, levels)
         || levels < 1 || levels > 10
         || !readBytes(file, bounds, sizeof(bounds))
@@ -493,8 +554,21 @@ Mesh* loadTerrain(const std::string& filename, int requestedLOD) {
         0, std::min(requestedLOD, (int)levels - 1)
     );
 
+    const bool startsWithMesh = magic[3] == '2';
+
     for (unsigned int level = 0; level < levels; ++level) {
         if (loaderShouldStop()) return 0;
+
+        if (level == 0 && startsWithMesh) {
+            Mesh* mesh = selected == 0 ? new Mesh : 0;
+            if (!readTerrainMesh(file, mesh)) {
+                delete mesh;
+                return 0;
+            }
+            if (mesh)
+                return mesh;
+            continue;
+        }
 
         unsigned int columns, rows;
 
@@ -697,7 +771,8 @@ bool loadIndex(const std::string& folder) {
         magic.erase(magic.size() - 1);
     }
 
-    if (magic != "TERRAIN_INDEX_V1")
+    exactTerrain = magic == "TERRAIN_INDEX_V2";
+    if (!exactTerrain && magic != "TERRAIN_INDEX_V1")
         return false;
 
     unsigned int count;
@@ -785,6 +860,7 @@ DWORD WINAPI loaderMain(void*) {
         if (mesh && !loaderShouldStop()) {
             structures = buildings.load(
                 tiles[request.tile].buildingFilename,
+                request.details,
                 loaderShouldStop
             );
         }
@@ -792,6 +868,7 @@ DWORD WINAPI loaderMain(void*) {
         if (mesh && !loaderShouldStop()) {
             roadsData = roads.load(
                 tiles[request.tile].roadFilename,
+                request.details,
                 loaderShouldStop
             );
         }
@@ -815,6 +892,7 @@ DWORD WINAPI loaderMain(void*) {
         Result result;
         result.tile = request.tile;
         result.lod = request.lod;
+        result.details = request.details;
         result.mesh = mesh;
         result.plants = plants;
         result.structures = structures;
@@ -946,6 +1024,7 @@ void updateStreaming() {
             tile.roadsData->upload();
 
         tile.loadedLOD = result.lod;
+        tile.loadedDetails = result.details;
 
         if (tileComplete(tile))
             tile.incompleteLoads = 0;
@@ -1048,11 +1127,23 @@ void updateStreaming() {
         if (distance > 800) ++lod;
         lod = std::min(lod, 4);
 
+        // Height grids do not follow the edges of roads, which would show
+        // next to the camera.
+        if (exactTerrain && distance < 75)
+            lod = std::max(0, lodBias - 2);
+
         tile.wantedLOD = lod;
+
+        // Small parts are loaded a little before they come into view, and
+        // dropped only well after. Older data has none.
+        tile.wantedDetails = !exactTerrain
+            || distance < detailDistance
+                + (tile.mesh && tile.loadedDetails ? 150 : 50);
 
         bool needs =
             !tile.mesh
             || tile.loadedLOD != lod
+            || tile.loadedDetails != tile.wantedDetails
             || !tileReady(tile);
 
         // Tiles beyond the distance where the cache filled up would only be
@@ -1084,6 +1175,7 @@ void updateStreaming() {
         Request request;
         request.tile = best;
         request.lod = tiles[best].wantedLOD;
+        request.details = tiles[best].wantedDetails;
 
         tiles[best].pending = true;
         requests.push_back(request);
@@ -1286,6 +1378,9 @@ void applyViewerSettings() {
     buildings.setMaximumDistance(
         farPlane * value[settings::BUILDING_DISTANCE] / 100
     );
+    detailDistance = value[settings::DETAIL_DISTANCE];
+    buildings.setDetailDistance(detailDistance);
+    roads.setDetailDistance(detailDistance);
     roads.setMaximumDistance(
         farPlane * value[settings::ROAD_DISTANCE] / 100
     );
@@ -1657,6 +1752,22 @@ void drawSky() {
     glEnable(GL_DEPTH_TEST);
 }
 
+// Repeat the ground texture across the tile. The repeats continue from one
+// tile to the next even when the tile is not a multiple of their size.
+void useGroundScale(const Tile& tile, double metres) {
+    const double east = (tile.xmin - originX) / metres;
+    const double south = (originY - tile.ymax) / metres;
+    const GLfloat scale = (GLfloat)(1 / metres);
+    const GLfloat sPlane[] = {
+        scale, 0, 0, (GLfloat)(east - std::floor(east))
+    };
+    const GLfloat tPlane[] = {
+        0, 0, scale, (GLfloat)(south - std::floor(south))
+    };
+    glTexGenfv(GL_S, GL_OBJECT_PLANE, sPlane);
+    glTexGenfv(GL_T, GL_OBJECT_PLANE, tPlane);
+}
+
 void plainGroundColour(float brightness) {
     glColor3f(0.65f * brightness, 0.67f * brightness, 0.61f * brightness);
 }
@@ -1768,13 +1879,8 @@ void render() {
     drawnTiles = 0;
     drawnTriangles = 0;
 
-    // Ground textures repeat every 20 metres.
-    const GLfloat sPlane[] = { 0.05f, 0.0f, 0.0f, 0.0f };
-    const GLfloat tPlane[] = { 0.0f, 0.0f, 0.05f, 0.0f };
     glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
     glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
-    glTexGenfv(GL_S, GL_OBJECT_PLANE, sPlane);
-    glTexGenfv(GL_T, GL_OBJECT_PLANE, tPlane);
     glEnable(GL_TEXTURE_GEN_S);
     glEnable(GL_TEXTURE_GEN_T);
     glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
@@ -1819,6 +1925,7 @@ void render() {
                     GL_TEXTURE_2D,
                     groundMaterials[group.material].texture
                 );
+                useGroundScale(tile, groundMaterials[group.material].metres);
                 glColor3f(brightness, brightness, brightness);
             }
             drawTerrain(mesh, group.first, group.count);
@@ -2486,6 +2593,12 @@ std::string findDataFolder(
     const std::string& name,
     const std::string& indexFile
 ) {
+    // Data from the converter is all in one folder.
+    if (!terrainFolder.empty()
+        && common::fileExists(terrainFolder + "\\" + indexFile)) {
+        return terrainFolder;
+    }
+
     std::vector<std::string> places;
     if (!terrainFolder.empty())
         places.push_back(terrainFolder + "\\..");

@@ -379,7 +379,11 @@ static std::vector<unsigned char> halvePicture(
     return result;
 }
 
-GLuint loadTexture(const std::string& filename, TextureUse use) {
+GLuint loadTexture(
+    const std::string& filename,
+    TextureUse use,
+    bool* transparent
+) {
     std::ifstream file(filename.c_str(), std::ios::binary);
     if (!file)
         return 0;
@@ -414,6 +418,8 @@ GLuint loadTexture(const std::string& filename, TextureUse use) {
         if (pixels[i + 3] != 255)
             opaque = false;
     }
+    if (transparent)
+        *transparent = !opaque;
 
     // Sizes that are not powers of two work only on newer graphics cards.
     // The picture is made smaller if the settings ask for it or if it is too

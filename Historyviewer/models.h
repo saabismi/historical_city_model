@@ -36,6 +36,8 @@ struct Item {
 
     unsigned int firstGroup; // First group in Data::groups.
     unsigned int groupCount;
+
+    bool detail; // Small parts, drawn only near the camera.
 };
 
 // The items of one terrain tile.
@@ -79,10 +81,16 @@ public:
     std::string filenameForTerrain(const std::string& terrainFilename) const;
 
     // Read a tile file without OpenGL calls, for the background thread.
-    // An empty filename is normal and returns null.
-    Data* load(const std::string& filename, bool (*cancelled)());
+    // An empty filename is normal and returns null. Without details the
+    // small parts are left out, which saves memory in tiles far away.
+    Data* load(
+        const std::string& filename,
+        bool details,
+        bool (*cancelled)()
+    );
 
     void setMaximumDistance(double distance);
+    void setDetailDistance(double distance); // For items of small parts.
 
     // Draw the visible tiles of one frame: begin, render each tile, end.
     // The modelview matrix must hold only the camera rotation.
@@ -101,16 +109,23 @@ public:
     unsigned long drawnTriangles;
 
 private:
-    bool readData(std::ifstream& file, Data& data, bool (*cancelled)());
+    bool readData(
+        std::ifstream& file,
+        Data& data,
+        bool details,
+        bool (*cancelled)()
+    );
     void useMaterial(unsigned int material);
 
     const Format& format;
     std::vector<GLuint> textures;
+    std::vector<bool> transparentTextures; // Nets and fences.
 
     // Not changed after initialize(), so both threads may read it.
     std::map<std::string, std::string> tileFiles;
 
     double maximumDistance;
+    double detailDistance;
     unsigned int currentMaterial;
     float brightness;
     volatile LONG failedLoads;
