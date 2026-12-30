@@ -58,6 +58,7 @@
 		<Unit filename="settings.h" />
 		<Unit filename="vegetation.cpp" />
 		<Unit filename="vegetation.h" />
+		<Unit filename="xp_compat.cpp" />
 		<Extensions>
 			<code_completion />
 			<debugger />

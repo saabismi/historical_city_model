@@ -17,10 +17,12 @@ How the viewer is built, how it works inside, and where to change things. How to
 
 ```
 windres Historyviewer.rc resources.o
-g++ -std=c++98 -O2 -static -mwindows resources.o car.cpp common.cpp main.cpp models.cpp settings.cpp vegetation.cpp -o bin\Release\Historyviewer.exe -lgdi32 -luser32 -lkernel32 -lopengl32 -lwinmm
+g++ -std=c++98 -O2 -static -mwindows resources.o car.cpp common.cpp main.cpp models.cpp settings.cpp vegetation.cpp xp_compat.cpp -o bin\Release\Historyviewer.exe -lgdi32 -luser32 -lkernel32 -lopengl32 -lwinmm
 ```
 
 Use a 32-bit MinGW for a program that runs on 32-bit Windows. `main_old.cpp` is not part of the program.
+
+**Newer compilers and Windows XP:** newer MinGW libraries use functions that came after Windows XP (such as `GetThreadId`), and XP then refuses to start the program. `xp_compat.cpp` replaces them, so keep it in the build. To see what a finished program needs from Windows, run `objdump -p Historyviewer.exe` and look at the names under `DLL Name`.
 
 ## Source files
 
@@ -29,6 +31,7 @@ Use a 32-bit MinGW for a program that runs on 32-bit Windows. `main_old.cpp` is 
 | `main.cpp` | Windows, input, cameras, terrain and ground, tile loading, the text overlay, the menu and the start window |
 | `models.cpp` | Buildings and roads: `models::Layer` reads and draws both |
 | `vegetation.cpp` | Plants as billboards |
+| `xp_compat.cpp` | Replacements for functions that Windows XP lacks, only for newer compilers |
 | `car.cpp` | The car: driving, its camera, its model and the ground under it |
 | `settings.cpp` | Graphics presets, `settings.ini` and the rows of the menu |
 | `common.cpp` | File reading, textures, vertex buffers, visibility tests |
