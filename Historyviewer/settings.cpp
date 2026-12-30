@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <fstream>
 
 namespace settings {
 
@@ -15,7 +16,7 @@ static const char* const LIMITS[] = { "off", "30 FPS", "60 FPS" };
 static const char* const LOADINGS[] = { "gentle", "normal" };
 
 static const char* const PRESETS[PRESET_COUNT + 1] = {
-    "Very low", "Low", "Medium", "High", "Ultra", "own settings"
+    "Very low", "Low", "Medium", "High", "Ultra", "custom"
 };
 
 struct Item {
@@ -35,59 +36,67 @@ struct Item {
 static const Item items[COUNT] = {
     {"Preset", 0, 0, PRESET_COUNT, 1, "", PRESETS, false, false,
         {0, 0, 0, 0, 0}},
-    {"View distance", "ViewDistance", 200, 20000, 0, " m", 0, false, true,
+    {"View distance", "view_distance", 200, 20000, 0, " m", 0, false, true,
         {400, 800, 1200, 10000, 20000}},
-    {"Load radius", "LoadRadius", 200, 20000, 0, " m", 0, false, true,
+    {"Load radius", "load_radius", 200, 20000, 0, " m", 0, false, true,
         {400, 800, 1200, 10000, 20000}},
-    {"Unload radius", "UnloadRadius", 300, 25000, 0, " m", 0, false, true,
+    {"Unload radius", "unload_radius", 300, 25000, 0, " m", 0, false, true,
         {600, 1100, 1500, 15000, 25000}},
-    {"Cache", "CacheMB", 32, 512, 16, " MB", 0, false, true,
+    {"Cache", "cache_mb", 32, 512, 16, " MB", 0, false, true,
         {32, 48, 96, 192, 512}},
-    {"Buildings up to", "BuildingDistance", 25, 100, 25,
+    {"Buildings up to", "building_distance", 25, 100, 25,
         "% of view distance", 0, false, true, {100, 100, 100, 100, 100}},
-    {"Roads up to", "RoadDistance", 25, 100, 25,
+    {"Roads up to", "road_distance", 25, 100, 25,
         "% of view distance", 0, false, true, {100, 100, 100, 100, 100}},
-    {"Small parts up to", "DetailDistance", 0, 2000, 50, " m", 0,
+    {"Small parts up to", "detail_distance", 0, 2000, 50, " m", 0,
         false, true, {100, 200, 300, 600, 2000}},
-    {"Vegetation up to", "VegetationDistance", 25, 100, 25,
+    {"Vegetation up to", "vegetation_distance", 25, 100, 25,
         "% of view distance", 0, false, true, {100, 100, 100, 100, 100}},
-    {"Terrain detail", "TerrainDetail", 0, 3, 1, "", DETAILS, false, true,
+    {"Terrain detail", "terrain_detail", 0, 3, 1, "", DETAILS, false, true,
         {3, 2, 1, 0, 0}},
-    {"Ground", "GroundTextures", 0, 1, 1, "", GROUNDS, false, true,
+    {"Ground", "ground_textures", 0, 1, 1, "", GROUNDS, false, true,
         {1, 1, 1, 1, 1}},
-    {"Lighting", "Lighting", 0, 1, 1, "", OFF_ON, false, true,
+    {"Lighting", "lighting", 0, 1, 1, "", OFF_ON, false, true,
         {1, 1, 1, 1, 1}},
-    {"Vegetation cards", "VegetationCards", 1, 4, 1, "", 0, false, true,
+    {"Vegetation cards", "vegetation_cards", 1, 4, 1, "", 0, false, true,
         {1, 2, 3, 4, 4}},
-    {"Vegetation LOD floor", "VegetationLod", 0, 2, 1, "", 0, false, true,
+    {"Vegetation LOD floor", "vegetation_lod", 0, 2, 1, "", 0, false, true,
         {2, 1, 0, 0, 0}},
-    {"Vegetation density (1/N)", "VegetationDensity", 1, 16, 1, "", 0,
+    {"Vegetation density (1/N)", "vegetation_density", 1, 16, 1, "", 0,
         false, true, {6, 4, 3, 2, 1}},
-    {"Texture size", "TextureSize", 0, 2, 1, "", DETAILS, true, true,
+    {"Texture size", "texture_size", 0, 2, 1, "", DETAILS, true, true,
         {2, 0, 0, 0, 0}},
-    {"Texture compression", "TextureCompression", 0, 1, 1, "", OFF_ON,
+    {"Texture compression", "texture_compression", 0, 1, 1, "", OFF_ON,
         true, true, {1, 1, 1, 0, 0}},
-    {"Texture filter", "TextureFilter", 0, 3, 1, "", FILTERS, false, true,
+    {"Texture filter", "texture_filter", 0, 3, 1, "", FILTERS, false, true,
         {0, 0, 1, 2, 3}},
-    {"Fog", "Fog", 0, 1, 1, "", OFF_ON, false, true, {1, 1, 1, 1, 1}},
-    {"Sky", "Sky", 0, 1, 1, "", OFF_ON, false, true, {1, 1, 1, 1, 1}},
-    {"Frame rate limit", "FrameLimit", 0, 2, 1, "", LIMITS, false, false,
+    {"Fog", "fog", 0, 1, 1, "", OFF_ON, false, true, {1, 1, 1, 1, 1}},
+    {"Sky", "sky", 0, 1, 1, "", OFF_ON, false, true, {1, 1, 1, 1, 1}},
+    {"Frame rate limit", "frame_limit", 0, 2, 1, "", LIMITS, false, false,
         {0, 0, 0, 0, 0}},
-    {"Vertical sync", "VerticalSync", 0, 1, 1, "", OFF_ON, false, false,
+    {"Vertical sync", "vertical_sync", 0, 1, 1, "", OFF_ON, false, false,
         {1, 1, 1, 1, 1}},
-    {"Background loading", "BackgroundLoading", 0, 1, 1, "", LOADINGS,
+    {"Background loading", "background_loading", 0, 1, 1, "", LOADINGS,
         false, false, {1, 1, 1, 1, 1}},
-    {"Full screen", "FullScreen", 0, 1, 1, "", OFF_ON, true, false,
+    {"Full screen", "full_screen", 0, 1, 1, "", OFF_ON, true, false,
         {0, 0, 0, 0, 0}},
     {"Full screen resolution", 0, 0, 0, 1, "", 0, true, false,
+        {0, 0, 0, 0, 0}},
+    {"Save settings to file", 0, 0, 0, 0, "", 0, false, false,
+        {0, 0, 0, 0, 0}},
+    {"Load settings from file", 0, 0, 0, 0, "", 0, false, false,
         {0, 0, 0, 0, 0}},
     {"Exit to Windows", 0, 0, 0, 0, "", 0, false, false, {0, 0, 0, 0, 0}}
 };
 
-static const char* const SECTION = "Graphics";
+static const char* const SECTION = "Settings";
 
 int values[COUNT];
 static int startValues[COUNT];
+
+// What the menu shows after the names of the two buttons.
+static std::string saveText = "Enter";
+static std::string loadText = "Enter";
 
 const char* presetName(int preset) {
     return PRESETS[preset];
@@ -200,6 +209,9 @@ void change(int index, int direction) {
         return;
     }
 
+    saveText = "Enter";
+    loadText = "Enter";
+
     int step = item.step;
     if (index == VIEW_DISTANCE || index == LOAD_DISTANCE
         || index == UNLOAD_DISTANCE) {
@@ -225,7 +237,11 @@ std::string valueText(int index) {
     char text[80];
 
     if (index == EXIT)
-        return "button";
+        return "Home";
+    if (index == SAVE)
+        return saveText;
+    if (index == LOAD)
+        return fileFound() ? loadText : "no settings file found";
 
     if (index == RESOLUTION) {
         const DisplayMode& mode = displayModes()[value];
@@ -254,41 +270,43 @@ void rememberStart() {
 
 // The file is next to the program. If that folder is write protected, for
 // example on a CD, it is in the user's application data folder.
-static std::string filename() {
-    static std::string result;
-    if (!result.empty())
-        return result;
+static std::string programFile() {
+    return common::programFolder() + "\\settings.ini";
+}
 
-    result = common::programFolder() + "\\Historyviewer.ini";
-    HANDLE file = CreateFileA(
-        result.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-        0, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0
-    );
+static std::string userFile() {
+    char folder[MAX_PATH];
+    DWORD length = GetEnvironmentVariableA("APPDATA", folder, sizeof(folder));
+    return length > 0 && length < sizeof(folder)
+        ? std::string(folder) + "\\Historyviewer settings.ini"
+        : "";
+}
 
-    if (file != INVALID_HANDLE_VALUE) {
-        CloseHandle(file);
-    } else {
-        char folder[MAX_PATH];
-        DWORD length =
-            GetEnvironmentVariableA("APPDATA", folder, sizeof(folder));
-        if (length > 0 && length < sizeof(folder))
-            result = std::string(folder) + "\\Historyviewer.ini";
+static std::string existingFile() {
+    if (common::fileExists(programFile()))
+        return programFile();
+    return common::fileExists(userFile()) ? userFile() : "";
+}
+
+bool fileFound() {
+    return !existingFile().empty();
+}
+
+void useDefaults() {
+    usePreset(1);
+    for (int i = 0; i < COUNT; ++i) {
+        if (!items[i].quality && i != RESOLUTION && i != PRESET)
+            values[i] = items[i].presets[0];
     }
-
-    return result;
+    displayModes();
 }
 
 bool load() {
-    const std::string file = filename();
+    const std::string file = existingFile();
+    if (file.empty())
+        return false;
 
-    usePreset(1);
-    for (int i = 0; i < COUNT; ++i) {
-        if (!items[i].quality)
-            values[i] = items[i].presets[0];
-    }
-    const std::vector<DisplayMode>& modes = displayModes();
-
-    bool found = false;
+    useDefaults();
     for (int i = 0; i < COUNT; ++i) {
         if (!items[i].key)
             continue;
@@ -300,17 +318,14 @@ bool load() {
             values[i] = std::max(
                 items[i].minimum, std::min(items[i].maximum, value)
             );
-            found = true;
         }
     }
 
-    char text[80];
+    const std::vector<DisplayMode>& modes = displayModes();
     DisplayMode mode;
-    GetPrivateProfileStringA(
-        SECTION, "Resolution", "", text, sizeof(text), file.c_str()
-    );
     if (std::sscanf(
-            text, "%dx%dx%d", &mode.width, &mode.height, &mode.bits
+            common::iniText(file, SECTION, "resolution").c_str(),
+            "%dx%dx%d", &mode.width, &mode.height, &mode.bits
         ) == 3) {
         for (std::size_t i = 0; i < modes.size(); ++i) {
             if (sameMode(modes[i], mode))
@@ -320,25 +335,52 @@ bool load() {
 
     fixDistances();
     findPreset();
-    return found;
+    saveText = "Enter";
+    loadText = "loaded";
+    return true;
 }
 
-void save() {
-    const std::string file = filename();
-    char text[80];
+// Every value gets a comment that tells what can be written there.
+static bool write(const std::string& filename) {
+    if (filename.empty())
+        return false;
+
+    std::ofstream file(filename.c_str(), std::ios::binary);
+    file << "; Graphics settings of Historyviewer. This is the preset "
+        "\"Custom settings\".\r\n"
+        "; Delete this file to get rid of it.\r\n\r\n"
+        "[" << SECTION << "]\r\n";
 
     for (int i = 0; i < COUNT; ++i) {
-        if (!items[i].key)
+        const Item& item = items[i];
+        if (!item.key)
             continue;
-        std::sprintf(text, "%d", values[i]);
-        WritePrivateProfileStringA(
-            SECTION, items[i].key, text, file.c_str()
-        );
+
+        file << "; " << item.label << ": ";
+        if (item.names) {
+            for (int value = item.minimum; value <= item.maximum; ++value) {
+                file << (value > item.minimum ? ", " : "")
+                    << value << " = " << item.names[value];
+            }
+        } else {
+            file << item.minimum << " to " << item.maximum << item.unit;
+        }
+        file << "\r\n" << item.key << " = " << values[i] << "\r\n";
     }
 
     const DisplayMode& mode = displayModes()[values[RESOLUTION]];
-    std::sprintf(text, "%dx%dx%d", mode.width, mode.height, mode.bits);
-    WritePrivateProfileStringA(SECTION, "Resolution", text, file.c_str());
+    file << "; Full screen resolution: width x height x bits\r\n"
+        "resolution = " << mode.width << "x" << mode.height
+        << "x" << mode.bits << "\r\n";
+    file.close();
+    return !file.fail();
+}
+
+bool save() {
+    const bool saved = write(programFile()) || write(userFile());
+    saveText = saved ? "saved" : "cannot write the file";
+    loadText = "Enter";
+    return saved;
 }
 
 } // namespace settings

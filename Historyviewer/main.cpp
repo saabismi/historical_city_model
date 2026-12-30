@@ -28,6 +28,10 @@ const string roadsLocation = "espoo2008_roads";
 // Contains both the vegetation and the ground materials.
 const string landcoverLocation = "espoo2008_landcover_viewer";
 
+// What the program shows. Its name and logo are read from this file, see
+// loadProgramInfo().
+const string programFile = "program.ini";
+
 const double PI = 3.14159265358979323846;
 
 // Viewer coordinates: X east, Y up, Z south.
@@ -245,6 +249,8 @@ HWND windowHandle = 0;
 HDC deviceContext = 0;
 HGLRC renderingContext = 0;
 GLuint fontBase = 0;
+std::string windowTitle = "Historyviewer";
+std::string logoFile; // Icon with several sizes, or empty.
 int fontWidth = 9; // Width of one fixed-pitch character in pixels.
 
 int viewportWidth = 1100;
@@ -254,16 +260,14 @@ int viewportHeight = 750;
 bool running = true;
 bool helpVisible = true;
 bool wireframe = false;
-bool orbitMode = true;
+bool orbitMode = false;
 bool settingsVisible = false;
 bool fullScreen = false;
 int screenMode = 0; // Full screen mode in use, not the one in the menu.
 int selectedSetting = 0;
 
-bool leftDragging = false;
 bool rightDragging = false;
-int mouseX = 0;
-int mouseY = 0;
+bool mouseCaptured = false;
 
 bool keys[256] = { false };
 
@@ -272,8 +276,9 @@ Vec camera;
 Vec target;
 double yaw = 0;
 double pitch = -0.5;
-double orbitDistance = 800;
+double orbitDistance = 100;
 double movementSpeed = 80;
+const double MOUSE_SENSITIVITY = 0.003; // Radians for each pixel.
 
 // Terrain index and shared map origin.
 std::vector<Tile> tiles;
@@ -1370,31 +1375,95 @@ void updateOrbitCamera() {
     camera = target - forwardVector() * orbitDistance;
 }
 
-void homeCamera() {
+// Start in flight mode, low over the middle of the area.
+void placeStartCamera() {
     double xmin = tiles[0].xmin;
     double xmax = tiles[0].xmax;
     double ymin = tiles[0].ymin;
     double ymax = tiles[0].ymax;
-    double highest = tiles[0].zmax;
 
     for (size_t i = 1; i < tiles.size(); ++i) {
         xmin = std::min(xmin, tiles[i].xmin);
         xmax = std::max(xmax, tiles[i].xmax);
         ymin = std::min(ymin, tiles[i].ymin);
         ymax = std::max(ymax, tiles[i].ymax);
-        highest = std::max(highest, tiles[i].zmax);
     }
 
-    target = Vec(
-        (xmin + xmax) * 0.5 - originX,
-        highest - originZ,
-        originY - (ymin + ymax) * 0.5
-    );
+    camera.x = (xmin + xmax) * 0.5 - originX;
+    camera.z = originY - (ymin + ymax) * 0.5;
 
-    orbitDistance = loadRadius * 0.8;
+    // The middle may be outside all tiles, so take the nearest one.
+    size_t nearest = 0;
+    for (size_t i = 1; i < tiles.size(); ++i) {
+        if (tileDistance(tiles[i]) < tileDistance(tiles[nearest]))
+            nearest = i;
+    }
+    if (tileDistance(tiles[nearest]) > 0) {
+        camera.x =
+            (tiles[nearest].xmin + tiles[nearest].xmax) * 0.5 - originX;
+        camera.z =
+            originY - (tiles[nearest].ymin + tiles[nearest].ymax) * 0.5;
+    }
+
+    camera.y = tiles[nearest].zmax - originZ + 40;
     yaw = 0;
-    pitch = -0.55;
-    updateOrbitCamera();
+    pitch = -0.3;
+}
+
+// ---------------------------------------------------------------------------
+// Mouse
+// ---------------------------------------------------------------------------
+
+// While the mouse is captured, it is hidden and stays in the window, and
+// moving it turns the camera without a button.
+
+POINT windowCentre() {
+    POINT centre = { viewportWidth / 2, viewportHeight / 2 };
+    return centre;
+}
+
+void releaseMouse() {
+    if (!mouseCaptured)
+        return;
+    mouseCaptured = false;
+    ClipCursor(0);
+    ShowCursor(TRUE);
+}
+
+void captureMouse() {
+    RECT area;
+    GetClientRect(windowHandle, &area);
+    MapWindowPoints(windowHandle, 0, (POINT*)&area, 2);
+    ClipCursor(&area);
+
+    POINT centre = windowCentre();
+    ClientToScreen(windowHandle, &centre);
+    SetCursorPos(centre.x, centre.y);
+
+    if (!mouseCaptured) {
+        mouseCaptured = true;
+        ShowCursor(FALSE);
+    }
+}
+
+// The menu and other programs get the mouse. It is taken back only after
+// the button is up, so that the title bar can still be used.
+void updateMouseCapture() {
+    const bool wanted = !settingsVisible
+        && GetForegroundWindow() == windowHandle
+        && !IsIconic(windowHandle);
+
+    if (!wanted)
+        releaseMouse();
+    else if (!mouseCaptured && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000))
+        captureMouse();
+}
+
+void showMessage(const char* message, const char* title) {
+    releaseMouse();
+    MessageBoxA(
+        windowHandle, message, title, MB_OK | MB_ICONINFORMATION
+    );
 }
 
 // Move the camera to a tile in the partial building dataset.
@@ -1419,11 +1488,9 @@ void focusBuildingSample() {
         return;
     }
 
-    MessageBoxA(
-        windowHandle,
+    showMessage(
         "No building files match the loaded terrain tiles.",
-        "Building sample",
-        MB_OK | MB_ICONINFORMATION
+        "Building sample"
     );
 }
 
@@ -1461,12 +1528,7 @@ void enterCar() {
         }
     }
 
-    MessageBoxA(
-        windowHandle,
-        "There is no ground here to drive on.",
-        "Car",
-        MB_OK | MB_ICONINFORMATION
-    );
+    showMessage("There is no ground here to drive on.", "Car");
 }
 
 void updateCar(double dt) {
@@ -1629,6 +1691,18 @@ void changeSetting(int direction) {
         return;
     }
 
+    if (selectedSetting == settings::SAVE) {
+        if (direction > 0)
+            settings::save();
+        return;
+    }
+
+    if (selectedSetting == settings::LOAD) {
+        if (direction > 0 && settings::load())
+            applyViewerSettings();
+        return;
+    }
+
     settings::change(selectedSetting, direction);
     applyViewerSettings();
 }
@@ -1636,7 +1710,6 @@ void changeSetting(int direction) {
 void closeSettingsMenu() {
     settingsVisible = false;
     selectedSetting = 0;
-    settings::save();
 }
 
 // ---------------------------------------------------------------------------
@@ -1726,7 +1799,7 @@ void drawOverlay() {
     if (car::driving) {
         std::sprintf(
             line,
-            "C: leave the car  WASD: drive  Drag: look  Wheel: zoom  |  "
+            "C: leave the car  WASD: drive  Mouse: look  Wheel: zoom  |  "
             "%.0f km/h",
             car::speedKmh()
         );
@@ -1737,19 +1810,19 @@ void drawOverlay() {
             "F4: buildings  F6: roads"
         );
         lines.push_back(
-            "WASD: move    Q/E: down/up    Shift: faster"
+            "WASD: move    Q/E: down/up    Shift: faster    Mouse: look"
         );
         lines.push_back(
-            "Flight: right-drag look; wheel changes speed"
+            "Flight: wheel changes speed"
         );
         lines.push_back(
-            "Orbit: left-drag rotate; right-drag pan; wheel zoom"
+            "Orbit: right-drag pan; wheel zoom"
         );
         lines.push_back(
             car::available()
-                ? "Home: world view  F5: building sample  C: drive a car  "
-                  "Esc: settings"
-                : "Home: world view  F5: building sample  Esc: settings"
+                ? "F5: building sample  C: drive a car  Esc: settings  "
+                  "Home: exit"
+                : "F5: building sample  Esc: settings  Home: exit"
         );
     }
 
@@ -1873,7 +1946,7 @@ void drawSettingsMenu() {
     const int width = menu.width;
     const int bottom = top + 80 + menu.rowCount * menu.rowHeight;
 
-    glColor4f(0.16f, 0.16f, 0.16f, 1.0f);
+    glColor4f(0.16f, 0.16f, 0.16f, 0.85f);
     glBegin(GL_QUADS);
     glVertex2i(left, top);
     glVertex2i(left + width, top);
@@ -1894,7 +1967,7 @@ void drawSettingsMenu() {
     text(left + 24, top + 32, "Historyviewer settings");
     text(
         left + 24, top + 52,
-        "Up/Down select  Left/Right change  Enter activate  Esc close"
+        "Up/Down select  Left/Right change  Enter use  Esc close"
     );
 
     for (int row = 0; row < menu.rowCount; ++row) {
@@ -2288,6 +2361,13 @@ LRESULT CALLBACK windowProc(
             std::max(1, (int)LOWORD(lParam));
         viewportHeight =
             std::max(1, (int)HIWORD(lParam));
+        if (mouseCaptured)
+            captureMouse();
+        return 0;
+
+    case WM_MOVE:
+        if (mouseCaptured)
+            captureMouse();
         return 0;
 
     case WM_ACTIVATEAPP:
@@ -2307,12 +2387,24 @@ LRESULT CALLBACK windowProc(
         for (int i = 0; i < 256; ++i)
             keys[i] = false;
 
-        leftDragging = false;
         rightDragging = false;
-        ReleaseCapture();
+        releaseMouse();
         return 0;
 
     case WM_KEYDOWN:
+        if (wParam == VK_HOME) {
+            running = false;
+            return 0;
+        }
+
+        // The menu does not use these, so moving works while it is open.
+        if (wParam == 'W' || wParam == 'A' || wParam == 'S'
+            || wParam == 'D' || wParam == 'Q' || wParam == 'E'
+            || wParam == VK_SHIFT) {
+            keys[wParam] = true;
+            return 0;
+        }
+
         if (settingsVisible) {
             const bool repeated = (lParam & (1L << 30)) != 0;
 
@@ -2335,17 +2427,11 @@ LRESULT CALLBACK windowProc(
             return 0;
         }
 
-        if (wParam < 256)
-            keys[wParam] = true;
-
         // Ignore repeats for actions that toggle a state.
         if (!(lParam & (1L << 30))) {
             if (wParam == VK_ESCAPE) {
                 settingsVisible = true;
-                leftDragging = false;
                 rightDragging = false;
-                for (int i = 0; i < 256; ++i)
-                    keys[i] = false;
             }
 
             if (wParam == VK_F1)
@@ -2369,7 +2455,7 @@ LRESULT CALLBACK windowProc(
                     enterCar();
             }
 
-            if (wParam == VK_F5 || wParam == VK_TAB || wParam == VK_HOME)
+            if (wParam == VK_F5 || wParam == VK_TAB)
                 leaveCar();
 
             if (wParam == VK_F5)
@@ -2380,9 +2466,6 @@ LRESULT CALLBACK windowProc(
 
             if (wParam == VK_TAB)
                 switchCamera();
-
-            if (wParam == VK_HOME)
-                homeCamera();
         }
 
         return 0;
@@ -2405,52 +2488,42 @@ LRESULT CALLBACK windowProc(
             return 0;
         }
 
-        if (message == WM_LBUTTONDOWN)
-            leftDragging = true;
-        else
+        if (message == WM_RBUTTONDOWN)
             rightDragging = true;
 
-        mouseX = (short)LOWORD(lParam);
-        mouseY = (short)HIWORD(lParam);
-        SetCapture(hwnd);
         return 0;
 
-    case WM_LBUTTONUP:
     case WM_RBUTTONUP:
-        if (message == WM_LBUTTONUP)
-            leftDragging = false;
-        else
-            rightDragging = false;
-
-        if (!leftDragging && !rightDragging)
-            ReleaseCapture();
-
+        rightDragging = false;
         return 0;
 
     case WM_MOUSEMOVE: {
-        int x = (short)LOWORD(lParam);
-        int y = (short)HIWORD(lParam);
-        int dx = x - mouseX;
-        int dy = y - mouseY;
+        if (!mouseCaptured)
+            return 0;
 
-        mouseX = x;
-        mouseY = y;
+        // The movement is measured from the middle of the window, where the
+        // mouse is then put back.
+        POINT centre = windowCentre();
+        int dx = (short)LOWORD(lParam) - centre.x;
+        int dy = (short)HIWORD(lParam) - centre.y;
+        if (dx == 0 && dy == 0)
+            return 0;
+        ClientToScreen(hwnd, &centre);
+        SetCursorPos(centre.x, centre.y);
 
         if (car::driving) {
-            if (leftDragging || rightDragging)
-                car::turnCamera(dx, dy);
+            car::turnCamera(dx, dy);
             return 0;
         }
 
-        if ((!orbitMode && rightDragging)
-            || (orbitMode && leftDragging)) {
-            yaw += dx * 0.005;
-            pitch -= dy * 0.005;
+        if (!orbitMode || !rightDragging) {
+            yaw += dx * MOUSE_SENSITIVITY;
+            pitch -= dy * MOUSE_SENSITIVITY;
             pitch = std::max(
                 -1.50,
                 std::min(1.50, pitch)
             );
-        } else if (orbitMode && rightDragging) {
+        } else {
             Vec right(
                 std::cos(yaw), 0, std::sin(yaw)
             );
@@ -2527,7 +2600,7 @@ int launcherResult = -1; // 1 start, 0 closed, -1 still open.
 
 enum {
     BUTTON_PRESET = 101, // One for each preset.
-    BUTTON_LAST = 110,
+    BUTTON_CUSTOM = 110,
     BOX_FULL_SCREEN,
     LIST_RESOLUTION
 };
@@ -2543,7 +2616,13 @@ LRESULT CALLBACK launcherProc(
         bool preset = id >= BUTTON_PRESET
             && id < BUTTON_PRESET + settings::PRESET_COUNT;
 
-        if (preset || id == BUTTON_LAST) {
+        if (preset || id == BUTTON_CUSTOM) {
+            // The file was read when this window opened.
+            if (preset) {
+                settings::useDefaults();
+                settings::usePreset(id - BUTTON_PRESET);
+            }
+
             settings::values[settings::FULL_SCREEN] =
                 IsDlgButtonChecked(hwnd, BOX_FULL_SCREEN) == BST_CHECKED;
 
@@ -2553,8 +2632,6 @@ LRESULT CALLBACK launcherProc(
             if (mode >= 0)
                 settings::values[settings::RESOLUTION] = (int)mode;
 
-            if (preset)
-                settings::usePreset(id - BUTTON_PRESET);
             launcherResult = 1;
             DestroyWindow(hwnd);
         }
@@ -2570,6 +2647,45 @@ LRESULT CALLBACK launcherProc(
 
     return DefWindowProcA(
         hwnd, message, wParam, lParam
+    );
+}
+
+// Read the name and the logo of the shown city. The file is next to the
+// program or in one of the three folders above it.
+void loadProgramInfo() {
+    std::string folder = common::programFolder();
+
+    for (int i = 0; i < 4; ++i, folder += "\\..") {
+        const std::string file = folder + "\\" + programFile;
+        if (!common::fileExists(file))
+            continue;
+
+        const std::string name = common::iniText(file, "Program", "name");
+        if (!name.empty())
+            windowTitle += " - " + name;
+
+        const std::string logo = common::iniText(file, "Program", "logo");
+        if (!logo.empty())
+            logoFile = common::joinPath(folder, logo);
+        return;
+    }
+}
+
+// The logo in one size, or null without a logo.
+HICON loadLogo(int size) {
+    return logoFile.empty() ? 0 : (HICON)LoadImageA(
+        0, logoFile.c_str(), IMAGE_ICON, size, size, LR_LOADFROMFILE
+    );
+}
+
+void setWindowIcons(HWND window) {
+    SendMessageA(
+        window, WM_SETICON, ICON_BIG,
+        (LPARAM)loadLogo(GetSystemMetrics(SM_CXICON))
+    );
+    SendMessageA(
+        window, WM_SETICON, ICON_SMALL,
+        (LPARAM)loadLogo(GetSystemMetrics(SM_CXSMICON))
     );
 }
 
@@ -2591,7 +2707,10 @@ HWND addControl(
 
 // Let the user choose the graphics settings. Returns false if they closed
 // the window instead.
-bool chooseSettings(HINSTANCE instance, bool settingsSaved) {
+bool chooseSettings(HINSTANCE instance) {
+    settings::useDefaults();
+    const bool settingsSaved = settings::load();
+
     WNDCLASSA wc;
     ZeroMemory(&wc, sizeof(wc));
 
@@ -2606,7 +2725,7 @@ bool chooseSettings(HINSTANCE instance, bool settingsSaved) {
 
     HWND launcher = CreateWindowA(
         wc.lpszClassName,
-        "Historyviewer - graphics",
+        windowTitle.c_str(),
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
         CW_USEDEFAULT, CW_USEDEFAULT,
         570, 225,
@@ -2615,6 +2734,7 @@ bool chooseSettings(HINSTANCE instance, bool settingsSaved) {
 
     if (!launcher)
         return false;
+    setWindowIcons(launcher);
 
     addControl(
         launcher, "STATIC",
@@ -2630,11 +2750,20 @@ bool chooseSettings(HINSTANCE instance, bool settingsSaved) {
         );
     }
 
-    HWND last = addControl(
-        launcher, "BUTTON", "Use the last settings",
-        BS_PUSHBUTTON | WS_TABSTOP, 20, 100, 202, 35, BUTTON_LAST
+    HWND custom = addControl(
+        launcher, "BUTTON",
+        settingsSaved ? "Custom settings" : "No settings file found",
+        BS_PUSHBUTTON | WS_TABSTOP, 20, 100, 202, 35, BUTTON_CUSTOM
     );
-    EnableWindow(last, settingsSaved);
+    EnableWindow(custom, settingsSaved);
+
+    if (HICON logo = loadLogo(64)) {
+        HWND picture = addControl(
+            launcher, "STATIC", "", SS_ICON,
+            470, 105, 64, 64, 0
+        );
+        SendMessageA(picture, STM_SETIMAGE, IMAGE_ICON, (LPARAM)logo);
+    }
 
     addControl(
         launcher, "BUTTON", "Full screen",
@@ -2666,7 +2795,7 @@ bool chooseSettings(HINSTANCE instance, bool settingsSaved) {
 
     ShowWindow(launcher, SW_SHOW);
     if (settingsSaved)
-        SetFocus(last);
+        SetFocus(custom);
 
     MSG message;
 
@@ -2713,7 +2842,7 @@ bool initializeOpenGL(HINSTANCE instance) {
 
     windowHandle = CreateWindowA(
         wc.lpszClassName,
-        "Historyviewer",
+        windowTitle.c_str(),
         fullScreen ? WS_POPUP : WS_OVERLAPPEDWINDOW,
         fullScreen ? 0 : CW_USEDEFAULT,
         fullScreen ? 0 : CW_USEDEFAULT,
@@ -2723,6 +2852,7 @@ bool initializeOpenGL(HINSTANCE instance) {
 
     if (!windowHandle)
         return false;
+    setWindowIcons(windowHandle);
 
     deviceContext = GetDC(windowHandle);
 
@@ -2956,10 +3086,9 @@ int WINAPI WinMain(
         return 1;
     }
 
-    bool settingsSaved = settings::load();
-    if (!chooseSettings(instance, settingsSaved))
+    loadProgramInfo();
+    if (!chooseSettings(instance))
         return 0;
-    settings::save();
     settings::rememberStart();
 
     if (!initializeOpenGL(instance)) {
@@ -3175,7 +3304,7 @@ int WINAPI WinMain(
     }
 
     applyViewerSettings();
-    homeCamera();
+    placeStartCamera();
 
     LARGE_INTEGER frequency;
     LARGE_INTEGER previous;
@@ -3215,6 +3344,7 @@ int WINAPI WinMain(
         previous = now;
         dt = std::min(dt, 0.1);
 
+        updateMouseCapture();
         updateCamera(dt);
         updateDriveTiles();
         updateStreaming();
@@ -3232,8 +3362,8 @@ int WINAPI WinMain(
         waitForNextFrame(now, frequency);
     }
     timeEndPeriod(1);
+    releaseMouse();
 
-    settings::save();
     if (fullScreen) {
         fullScreen = false;
         useScreenMode(false);
