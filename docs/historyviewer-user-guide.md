@@ -52,12 +52,13 @@ The program makes `car.ini` next to `Historyviewer.exe` the first time it starts
 | `braking` | 8.0 | m/s² |
 | `coasting` | 0.8 | Slowing down with no key pressed, m/s² |
 | `max_steer_degrees` | 35 | Largest angle of the front wheels, the same at every speed |
-| `steer_rate` | 70 | How fast the front wheels turn, degrees per second |
+| `steer_rate` | 70 | How fast the front wheels turn when the car stands still, degrees per second |
+| `steer_half_speed_kmh` | 40 | The wheels turn slower the faster you drive: half as fast at this speed. They straighten equally fast at every speed |
 | `mouse_sensitivity` | 0.003 | Turning of the camera in the car, radians per pixel |
 | `camera_distance` | 7.0 | Distance from the car when you get in, m |
 | `min_distance`, `max_distance` | 3.0, 60.0 | Limits of the mouse wheel, m |
 
-If the car turns too sharply at speed, lower `max_steer_degrees` or `steer_rate`. Delete the file to get the usual values back.
+If the steering is too quick at speed, lower `steer_half_speed_kmh`. If it is too slow, raise it. Delete the file to get the usual values back.
 
 ## Graphics settings
 
@@ -92,7 +93,7 @@ The result goes to `Historyviewer\tapiola2000`, where the program finds it. To o
 
 ## Name and logo
 
-`Historyviewer\program.ini` has the name in the title bar and the logo:
+The name in the title bar and the logo are built into the program, so the `.exe` works alone in any folder. To change them, put a file `program.ini` next to the program:
 
 ```
 [Program]
@@ -100,7 +101,7 @@ name = Tapiola 2000
 logo = logo\tapiola2000.ico
 ```
 
-The logo is an icon file. `python make_logo_icon.py picture.png` makes one from a picture.
+The program looks for the file next to itself and in the three folders above it. The place of the logo is relative to `program.ini`, and the logo is an icon file. `python make_logo_icon.py picture.png` makes one from a picture.
 
 ## Problems
 

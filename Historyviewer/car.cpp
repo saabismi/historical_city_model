@@ -25,6 +25,7 @@ enum {
     COASTING,
     MAX_STEER,
     STEER_RATE,
+    STEER_HALF_SPEED,
     MOUSE_SENSITIVITY,
     CAMERA_DISTANCE,
     MIN_DISTANCE,
@@ -56,7 +57,11 @@ const Setting SETTINGS[SETTING_COUNT] = {
     {"Driving", "max_steer_degrees", "35", 1, 80,
         "Largest angle of the front wheels, the same at every speed"},
     {"Driving", "steer_rate", "70", 1, 1000,
-        "How fast the front wheels turn, degrees per second"},
+        "How fast the front wheels turn when the car stands still, degrees "
+        "per second"},
+    {"Driving", "steer_half_speed_kmh", "40", 1, 10000,
+        "The wheels turn slower the faster you drive: half as fast at this "
+        "speed.\r\n; A larger number makes the steering quicker at speed"},
     {"Camera", "mouse_sensitivity", "0.003", 0.0001, 0.1,
         "Radians for each pixel that the mouse moves"},
     {"Camera", "camera_distance", "7.0", 1, 1000,
@@ -217,9 +222,19 @@ void drive(double seconds, const Controls& controls) {
     const double limit = settings[MAX_STEER] * PI / 180;
     const double wanted =
         (controls.left ? limit : 0) - (controls.right ? limit : 0);
-    steering = moveTowards(
-        steering, wanted, settings[STEER_RATE] * PI / 180 * seconds
-    );
+
+    // The faster the car, the more a small angle turns it, so the wheels
+    // turn slower at speed. They always straighten at the full rate.
+    const double fullRate = settings[STEER_RATE] * PI / 180;
+    if (steering * (wanted - steering) < 0) {
+        const double straighter = wanted * steering > 0 ? wanted : 0;
+        steering = moveTowards(steering, straighter, fullRate * seconds);
+    } else {
+        const double share = speed * 3.6 / settings[STEER_HALF_SPEED];
+        steering = moveTowards(
+            steering, wanted, fullRate / (1 + share * share) * seconds
+        );
+    }
 
     // The rear axle goes where the car points, and the front wheels turn
     // the car around it.
@@ -404,6 +419,13 @@ void loadSettings(const std::string& filename) {
         const Setting& setting = SETTINGS[i];
         const std::string text =
             common::iniText(filename, setting.section, setting.key);
+        // A file made by an older version gets the new values.
+        if (text.empty()) {
+            WritePrivateProfileStringA(
+                setting.section, setting.key, setting.usual, filename.c_str()
+            );
+        }
+
         char* end = 0;
         double value = std::strtod(text.c_str(), &end);
 

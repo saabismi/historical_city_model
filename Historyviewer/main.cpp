@@ -10,6 +10,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -250,7 +251,7 @@ HDC deviceContext = 0;
 HGLRC renderingContext = 0;
 GLuint fontBase = 0;
 std::string windowTitle = "Historyviewer";
-std::string logoFile; // Icon with several sizes, or empty.
+std::string logoFile; // Icon file, or empty to use the built-in one.
 int fontWidth = 9; // Width of one fixed-pitch character in pixels.
 
 int viewportWidth = 1100;
@@ -2684,9 +2685,35 @@ LRESULT CALLBACK launcherProc(
     );
 }
 
-// Read the name and the logo of the shown city. The file is next to the
-// program or in one of the three folders above it.
+// Value in the program.ini that was built into the program.
+std::string builtInText(const std::string& key) {
+    HRSRC found = FindResourceA(0, "PROGRAM_INI", (LPCSTR)RT_RCDATA);
+    if (!found)
+        return "";
+
+    const char* data = (const char*)LockResource(LoadResource(0, found));
+    std::istringstream lines(std::string(data, SizeofResource(0, found)));
+    std::string line;
+
+    while (std::getline(lines, line)) {
+        const size_t equals = line.find('=');
+        if (equals == std::string::npos
+            || line.substr(0, line.find_last_not_of(" \t", equals - 1) + 1)
+                != key) {
+            continue;
+        }
+        const size_t first = line.find_first_not_of(" \t", equals + 1);
+        const size_t last = line.find_last_not_of(" \t\r");
+        return first == std::string::npos || last < first
+            ? "" : line.substr(first, last - first + 1);
+    }
+    return "";
+}
+
+// Read the name and the logo of the shown city. A file next to the program,
+// or in one of the three folders above it, replaces the built-in ones.
 void loadProgramInfo() {
+    std::string name = builtInText("name");
     std::string folder = common::programFolder();
 
     for (int i = 0; i < 4; ++i, folder += "\\..") {
@@ -2694,22 +2721,32 @@ void loadProgramInfo() {
         if (!common::fileExists(file))
             continue;
 
-        const std::string name = common::iniText(file, "Program", "name");
-        if (!name.empty())
-            windowTitle += " - " + name;
-
+        name = common::iniText(file, "Program", "name");
         const std::string logo = common::iniText(file, "Program", "logo");
         if (!logo.empty())
             logoFile = common::joinPath(folder, logo);
-        return;
+        break;
     }
+
+    if (!name.empty())
+        windowTitle += " - " + name;
 }
 
 // The logo in one size, or null without a logo.
 HICON loadLogo(int size) {
-    return logoFile.empty() ? 0 : (HICON)LoadImageA(
-        0, logoFile.c_str(), IMAGE_ICON, size, size, LR_LOADFROMFILE
-    );
+    HANDLE logo = 0;
+    if (!logoFile.empty()) {
+        logo = LoadImageA(
+            0, logoFile.c_str(), IMAGE_ICON, size, size, LR_LOADFROMFILE
+        );
+    }
+    if (!logo) {
+        logo = LoadImageA(
+            GetModuleHandleA(0), MAKEINTRESOURCEA(1), IMAGE_ICON,
+            size, size, 0
+        );
+    }
+    return (HICON)logo;
 }
 
 void setWindowIcons(HWND window) {

@@ -41,6 +41,9 @@
 			<Add library="opengl32" />
 			<Add library="winmm" />
 		</Linker>
+		<Unit filename="Historyviewer.rc">
+			<Option compilerVar="WINDRES" />
+		</Unit>
 		<Unit filename="car.cpp" />
 		<Unit filename="car.h" />
 		<Unit filename="common.cpp" />

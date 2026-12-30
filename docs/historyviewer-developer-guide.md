@@ -16,7 +16,8 @@ How the viewer is built, how it works inside, and where to change things. How to
 **MinGW from the command line**, in the `Historyviewer` folder:
 
 ```
-g++ -std=c++98 -O2 -static -mwindows car.cpp common.cpp main.cpp models.cpp settings.cpp vegetation.cpp -o bin\Release\Historyviewer.exe -lgdi32 -luser32 -lkernel32 -lopengl32 -lwinmm
+windres Historyviewer.rc resources.o
+g++ -std=c++98 -O2 -static -mwindows resources.o car.cpp common.cpp main.cpp models.cpp settings.cpp vegetation.cpp -o bin\Release\Historyviewer.exe -lgdi32 -luser32 -lkernel32 -lopengl32 -lwinmm
 ```
 
 Use a 32-bit MinGW for a program that runs on 32-bit Windows. `main_old.cpp` is not part of the program.
@@ -31,6 +32,7 @@ Use a 32-bit MinGW for a program that runs on 32-bit Windows. `main_old.cpp` is 
 | `car.cpp` | The car: driving, its camera, its model and the ground under it |
 | `settings.cpp` | Graphics presets, `settings.ini` and the rows of the menu |
 | `common.cpp` | File reading, textures, vertex buffers, visibility tests |
+| `Historyviewer.rc` | The icon and `program.ini` that are built into the program |
 
 ## How it works
 
@@ -54,13 +56,13 @@ All are `.ini` files read with the Windows functions for them.
 |---|---|---|
 | `car.ini` | Next to the program | The program, if it is missing |
 | `settings.ini` | Next to the program, or `%APPDATA%\Historyviewer settings.ini` if that can't be written | "Save settings to file" |
-| `program.ini` | Next to the program or in one of the three folders above it | In the repository, edited by hand |
+| `program.ini` | Next to the program or in one of the three folders above it | In the repository, edited by hand. It is also built into the program and used when no file is found. For another icon in the `.exe`, change its name in `Historyviewer.rc` too |
 
 **A new graphics setting:** add it to the `enum` in `settings.h` and, at the same place, a row to `items` in `settings.cpp`. The row has its name in the menu, its name in the file, the limits, the step and the value for each preset. The menu and the file then handle it. Take it into use in `applyViewerSettings` in `main.cpp`.
 
 **Changing a preset:** edit the last numbers of the rows in `items` (Very low, Low, Medium, High, Ultra).
 
-**A new car value:** add it to the `enum` and to `SETTINGS` in `car.cpp`, and use it as `settings[NAME]`. The comment in the row is written to `car.ini`. A `car.ini` made earlier does not get the new line, but the usual value is used.
+**A new car value:** add it to the `enum` and to `SETTINGS` in `car.cpp`, and use it as `settings[NAME]`. The comment in the row is written to `car.ini`. A `car.ini` made earlier gets the new line without the comment.
 
 ## City data
 

@@ -20,7 +20,7 @@ This is the to-do list for Historyviewer. Older notes for the whole repo are in 
 | H7 | Flickering (z-fighting) when zoomed far out | Fixed 2026-12-30 (branch pr-10-depth-precision) |
 | H8 | Use the Tapiola 2000 logo, and title the window "Historyviewer - Tapiola 2000" | Fixed 2026-12-30 (branch pr-9-controls-and-settings) |
 | H9 | Car settings in an editable file | Fixed 2026-12-30 (branch pr-8-car-settings) |
-| H10 | Car steering must not get weaker at speed (also in Godot) | Fixed 2026-12-30 (branch pr-8-car-settings); Godot: branch car-full-steering in tapio-ota-viewer |
+| H10 | Car steering must not get weaker at speed (also in Godot) | Fixed 2026-12-30 (branches pr-8-car-settings and pr-12-steering-and-icon); Godot: branch car-full-steering in tapio-ota-viewer |
 
 ## Plans
 
@@ -60,6 +60,8 @@ The car's parameters should be in an editable file, for example the maximum stee
 
 ### H10: Steering at speed
 In both Godot and Historyviewer, the maximum steering angle must not get smaller as the speed rises. Now it is annoying to drive fast, because the car arbitrarily doesn't steer properly.
+
+Refined by Samuli the same day: the full angle must be reachable at speed too, but the wheels should turn towards it slower than at low speed.
 
 ## Plan details
 
