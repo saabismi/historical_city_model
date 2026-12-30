@@ -103,40 +103,9 @@ alternative in the future:
 
 ## Information about the viewer "Historyviewer"
 Historyviewer is a C++ OpenGL viewer intended to run also on old hardware (xp era) and windows xp
-before running or compiling the viewer, you should run `prepare_terrain_parallel.py` (step 6 above) to preprocess the terrain to a better and lighter format.
 
-The viewer finds the generated data folders by itself. It looks next to the terrain folder given as an argument, in the current folder, next to the program and in the three folders above it. A folder with another name also works, if it holds the right index file (for example `terrain_index.txt`).
+- [User guide](docs/historyviewer-user-guide.md): controls, driving, graphics settings, `car.ini` and `settings.ini`, adding the city data
+- [Developer guide](docs/historyviewer-developer-guide.md): building the program, how it works inside, file formats
+- [Issues and plans](issues-plans.md)
 
-The start window has five graphics presets, from Very low to Ultra. Esc opens all graphics settings in the viewer. They are saved in `Historyviewer.ini` next to the program, or in the application data folder if the program's own folder is write protected. Delete the file to start over.
-
-### Using the tiles of wallroofer, roader and landcoverer
-`convert_wallroofer_tiles.py` turns the tiles that wallroofer, roader and landcoverer make for the Godot viewer tapio-ota-viewer into one data folder for Historyviewer:
-
-`python convert_wallroofer_tiles.py C:\path\to\tapio-ota-viewer`
-
-It reads the folders `tiles_roader`, `tiles_landcoverer` and `tiles_wallroofer`, the plant models in `tiles\species` and the ground textures in `textures`, and does not change them. The result goes to `Historyviewer\tapiola2000`, where the viewer finds it. If there are other data folders too, drop the folder you want on `Historyviewer.exe`.
-
-- `--roader`, `--landcoverer` and `--wallroofer` give another tile folder, for example a program's own output folder.
-- `--tiles=-8_8,-8_9` converts only some tiles, which is good for a quick test. The names are in roader's `manifest.json`.
-- `--texture-size` and `--plant-size` change the size of the textures and of the tree pictures.
-
-Every tree and plant model becomes a billboard: pictures from four directions in three sizes. The terrain gets the exact mesh for near tiles and four coarser grids for tiles farther away. Small parts such as drainpipes, window frames and road markings are drawn only near the camera, up to the distance "Small parts up to" in the graphics settings.
-
-The converter needs `pip install numpy scipy pillow`.
-
-### Driving a car
-C puts the Vasa on the ground where you are (in orbit mode, at the orange cross) and gets you in. W and S accelerate and brake, S also reverses, A and D steer, dragging with the mouse turns the camera around the car and the wheel zooms. C gets you out again. The driving is the same as in tapio-ota-viewer: there is no suspension and there are no collisions.
-
-The converter makes the car from `models\VasaPB3_SF.glb` of tapio-ota-viewer. To add it to a data folder that was made earlier, run `python convert_wallroofer_tiles.py C:\path\to\tapio-ota-viewer --car-only`.
-
-### How to build
-- Set up code::blocks 10.05 (for maximum ensurement that no modern libraries etc are used accidentally)
-- create win32 gui app (frame based)
-- go to project-> build options -> debug
-- go to compiler settings -> other options and add -std=c++98
-- go to release -> compiler settings -> compiler flags and make sure "optimize even more (for speed) [-O2]" is checked
-- select the project name in the project build options window
-- go to linker settings
--	to "link libraries" add "gdi32" "user32" "opengl32" and "winmm" if they are not present already
-
-After that, you should be able to build and run the program! (given that you have all the correct files and city model data in the correct folder specified in `main.cpp`. After the 2008 model can be generated with ease, I can concentrate more on making a 1960s city model.
+The city data comes either from the scripts above (run at least `prepare_terrain_parallel.py`, step 6), or from the tiles of wallroofer, roader and landcoverer with `convert_wallroofer_tiles.py`.
