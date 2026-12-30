@@ -49,6 +49,11 @@ struct Controls {
 extern bool driving;
 extern double x, y, z; // Middle of the rear axle on the ground.
 
+// Read the driving and camera values from an .ini file. If there is no file,
+// one with the usual values is made. A missing or impossible value is
+// replaced by the usual one.
+void loadSettings(const std::string& filename);
+
 // Read the model. Without it the viewer works, but there is no car.
 bool initialize(const std::string& filename);
 bool available();
@@ -60,8 +65,9 @@ void leave();
 
 void update(double seconds, const Controls& controls, GroundHeight ground);
 
-// The mouse turns the camera around the car and the wheel zooms.
-void turnCamera(double yaw, double pitch);
+// The mouse turns the camera around the car and the wheel zooms. The
+// movement is in pixels.
+void turnCamera(int right, int down);
 void zoomCamera(double steps);
 void placeCamera(
     GroundHeight ground,

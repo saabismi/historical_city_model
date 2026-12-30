@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 
@@ -14,21 +15,58 @@ namespace {
 const double PI = 3.14159265358979323846;
 const double CELL = 3; // Metres.
 
-// Driving, the same values as in the Godot viewer.
-const double TOP_SPEED = 120 / 3.6;     // Metres per second.
-const double TOP_REVERSE = 20 / 3.6;
-const double ACCELERATION = 3;          // Fades towards the top speed.
-const double BRAKING = 8;
-const double COASTING = 0.8;            // Slowing down without the pedals.
-const double STEERING_LIMIT = 35 * PI / 180;
-const double STEERING_SPEED = 70 * PI / 180;
+// Values of car.ini, with the same names and meanings as in the Godot
+// viewer. A new value needs only a line here and one in SETTINGS.
+enum {
+    MAX_SPEED,
+    MAX_REVERSE,
+    ACCELERATION,
+    BRAKING,
+    COASTING,
+    MAX_STEER,
+    STEER_RATE,
+    MOUSE_SENSITIVITY,
+    CAMERA_DISTANCE,
+    MIN_DISTANCE,
+    MAX_DISTANCE,
+    SETTING_COUNT
+};
 
-// Steering gets smaller with speed, so that the sideways acceleration stays
-// below this.
-const double MAXIMUM_CORNERING = 15;
+struct Setting {
+    const char* section;
+    const char* key;
+    const char* usual; // As text, so that the file gets it as it is here.
+    double minimum;
+    double maximum;
+    const char* comment;
+};
 
-const double CAMERA_NEAREST = 3;
-const double CAMERA_FARTHEST = 60;
+const Setting SETTINGS[SETTING_COUNT] = {
+    {"Driving", "max_speed_kmh", "120", 1, 1000,
+        "Top speed, kilometres per hour"},
+    {"Driving", "max_reverse_kmh", "20", 1, 1000,
+        "Top speed in reverse, kilometres per hour"},
+    {"Driving", "acceleration", "3.0", 0.1, 100,
+        "From standstill, metres per second squared. It fades towards the "
+        "top speed:\r\n; 3.0 gives 0-100 km/h in about 13 seconds"},
+    {"Driving", "braking", "8.0", 0.1, 100,
+        "Metres per second squared"},
+    {"Driving", "coasting", "0.8", 0, 100,
+        "Slowing down when no key is pressed, metres per second squared"},
+    {"Driving", "max_steer_degrees", "35", 1, 80,
+        "Largest angle of the front wheels, the same at every speed"},
+    {"Driving", "steer_rate", "70", 1, 1000,
+        "How fast the front wheels turn, degrees per second"},
+    {"Camera", "mouse_sensitivity", "0.003", 0.0001, 0.1,
+        "Radians for each pixel that the mouse moves"},
+    {"Camera", "camera_distance", "7.0", 1, 1000,
+        "Metres from the car when you get in"},
+    {"Camera", "min_distance", "3.0", 1, 1000,
+        "Nearest and farthest distance of the mouse wheel, metres"},
+    {"Camera", "max_distance", "60.0", 1, 1000, 0}
+};
+
+double settings[SETTING_COUNT];
 
 struct Vertex {
     float x, y, z;
@@ -70,7 +108,7 @@ bool grounded = false; // False until the ground under the car is loaded.
 
 double cameraYaw = 0;
 double cameraPitch = 0;
-double cameraDistance = 7;
+double cameraDistance = 0; // 0 until the settings are loaded.
 
 double limited(double value, double low, double high) {
     return std::max(low, std::min(high, value));
@@ -147,38 +185,41 @@ void drawPart(const Part& part) {
 }
 
 void drive(double seconds, const Controls& controls) {
+    const double topSpeed = settings[MAX_SPEED] / 3.6;
+    const double topReverse = settings[MAX_REVERSE] / 3.6;
+    const double braking = settings[BRAKING];
+
     if (controls.forward && !controls.back) {
         if (speed < 0) {
-            speed = std::min(speed + BRAKING * seconds, 0.0);
+            speed = std::min(speed + braking * seconds, 0.0);
         } else {
-            const double share = speed / TOP_SPEED;
+            const double share = speed / topSpeed;
             speed = std::min(
-                speed + ACCELERATION * (1 - share * share) * seconds,
-                TOP_SPEED
+                speed + settings[ACCELERATION]
+                    * (1 - share * share) * seconds,
+                topSpeed
             );
         }
     } else if (controls.back && !controls.forward) {
         if (speed > 0)
-            speed = std::max(speed - BRAKING * seconds, 0.0);
+            speed = std::max(speed - braking * seconds, 0.0);
         else
             speed = std::max(
-                speed - ACCELERATION * 0.7 * seconds, -TOP_REVERSE
+                speed - settings[ACCELERATION] * 0.7 * seconds, -topReverse
             );
     } else {
         speed = moveTowards(
-            speed, 0, (controls.forward ? BRAKING : COASTING) * seconds
+            speed, 0,
+            (controls.forward ? braking : settings[COASTING]) * seconds
         );
     }
 
-    double limit = STEERING_LIMIT;
-    if (std::fabs(speed) > 0.1) {
-        limit = std::min(limit, std::atan(
-            wheelbase * MAXIMUM_CORNERING / (speed * speed)
-        ));
-    }
+    const double limit = settings[MAX_STEER] * PI / 180;
     const double wanted =
         (controls.left ? limit : 0) - (controls.right ? limit : 0);
-    steering = moveTowards(steering, wanted, STEERING_SPEED * seconds);
+    steering = moveTowards(
+        steering, wanted, settings[STEER_RATE] * PI / 180 * seconds
+    );
 
     // The rear axle goes where the car points, and the front wheels turn
     // the car around it.
@@ -338,6 +379,47 @@ double x = 0;
 double y = 0;
 double z = 0;
 
+void loadSettings(const std::string& filename) {
+    if (!common::fileExists(filename)) {
+        // Without write access, for example on a CD, there is just no file.
+        std::ofstream file(filename.c_str(), std::ios::binary);
+        file << "; The car of Historyviewer. Changes are read every time you "
+            "get in the car.\r\n"
+            "; Delete this file to get the usual values back.\r\n";
+
+        for (int i = 0; i < SETTING_COUNT; ++i) {
+            const Setting& setting = SETTINGS[i];
+            if (i == 0 || std::strcmp(
+                    setting.section, SETTINGS[i - 1].section
+                ) != 0) {
+                file << "\r\n[" << setting.section << "]\r\n";
+            }
+            if (setting.comment)
+                file << "; " << setting.comment << "\r\n";
+            file << setting.key << " = " << setting.usual << "\r\n";
+        }
+    }
+
+    for (int i = 0; i < SETTING_COUNT; ++i) {
+        const Setting& setting = SETTINGS[i];
+        const std::string text =
+            common::iniText(filename, setting.section, setting.key);
+        char* end = 0;
+        double value = std::strtod(text.c_str(), &end);
+
+        if (end == text.c_str() || !common::finiteValue(value))
+            value = std::strtod(setting.usual, 0);
+        settings[i] = limited(value, setting.minimum, setting.maximum);
+    }
+
+    settings[MAX_DISTANCE] =
+        std::max(settings[MAX_DISTANCE], settings[MIN_DISTANCE]);
+    cameraDistance = limited(
+        settings[CAMERA_DISTANCE],
+        settings[MIN_DISTANCE], settings[MAX_DISTANCE]
+    );
+}
+
 bool initialize(const std::string& filename) {
     shutdown();
 
@@ -427,15 +509,16 @@ void update(double seconds, const Controls& controls, GroundHeight ground) {
     }
 }
 
-void turnCamera(double yaw, double pitch) {
-    cameraYaw = wrapped(cameraYaw + yaw);
-    cameraPitch = limited(cameraPitch + pitch, -1.4, 0.3);
+void turnCamera(int right, int down) {
+    const double turn = settings[MOUSE_SENSITIVITY];
+    cameraYaw = wrapped(cameraYaw + right * turn);
+    cameraPitch = limited(cameraPitch - down * turn, -1.4, 0.3);
 }
 
 void zoomCamera(double steps) {
     cameraDistance = limited(
         cameraDistance * std::pow(1 / 1.12, steps),
-        CAMERA_NEAREST, CAMERA_FARTHEST
+        settings[MIN_DISTANCE], settings[MAX_DISTANCE]
     );
 }
 

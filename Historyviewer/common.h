@@ -32,6 +32,13 @@ bool finiteValue(double value);
 // Folder of the running program, without a slash at the end.
 std::string programFolder();
 
+// Value in an .ini file, or an empty text if the file does not have it.
+std::string iniText(
+    const std::string& filename,
+    const char* section,
+    const char* key
+);
+
 // Turn a relative path from an index file into a Windows filename.
 std::string joinPath(const std::string& folder, std::string relative);
 

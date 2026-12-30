@@ -1455,6 +1455,7 @@ void enterCar() {
 
     for (size_t i = 0; i < tiles.size(); ++i) {
         if (tileDistance(tiles[i], place.x, place.z) == 0) {
+            car::loadSettings(common::programFolder() + "\\car.ini");
             car::enter(place.x, place.y, place.z, yaw);
             return;
         }
@@ -2437,7 +2438,7 @@ LRESULT CALLBACK windowProc(
 
         if (car::driving) {
             if (leftDragging || rightDragging)
-                car::turnCamera(dx * 0.005, -dy * 0.005);
+                car::turnCamera(dx, dy);
             return 0;
         }
 
@@ -3127,6 +3128,8 @@ int WINAPI WinMain(
     car::initialize(
         findDataFolder("tapiola2000", "car\\vasa.car") + "\\car\\vasa.car"
     );
+
+    car::loadSettings(common::programFolder() + "\\car.ini");
 
     // Start the worker only after the indexes and textures are ready.
     InitializeCriticalSection(&loaderLock);

@@ -57,6 +57,18 @@ std::string programFolder() {
         : result.substr(0, separator);
 }
 
+std::string iniText(
+    const std::string& filename,
+    const char* section,
+    const char* key
+) {
+    char text[MAX_PATH];
+    GetPrivateProfileStringA(
+        section, key, "", text, sizeof(text), filename.c_str()
+    );
+    return text;
+}
+
 std::string joinPath(const std::string& folder, std::string relative) {
     std::replace(relative.begin(), relative.end(), '/', '\\');
     return folder + "\\" + relative;
