@@ -1,3 +1,4 @@
+#include "car.h"
 #include "common.h"
 #include "models.h"
 #include "settings.h"
@@ -9,6 +10,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -26,6 +28,10 @@ const string roadsLocation = "espoo2008_roads";
 
 // Contains both the vegetation and the ground materials.
 const string landcoverLocation = "espoo2008_landcover_viewer";
+
+// What the program shows. Its name and logo are read from this file, see
+// loadProgramInfo().
+const string programFile = "program.ini";
 
 const double PI = 3.14159265358979323846;
 
@@ -154,6 +160,7 @@ struct GroundData {
 struct GroundMaterial {
     std::string id;
     GLuint texture;
+    float metres; // Width of one repeat.
 };
 
 // Each terrain tile may have vegetation and buildings, or neither.
@@ -181,6 +188,8 @@ struct Tile {
     Mesh* mesh;
     int loadedLOD;
     int wantedLOD;
+    bool loadedDetails; // Small parts of buildings and roads.
+    bool wantedDetails;
     bool pending;
     bool failed;
     int incompleteLoads; // Loads where an indexed data file was unreadable.
@@ -193,6 +202,8 @@ struct Tile {
           mesh(0),
           loadedLOD(-1),
           wantedLOD(-1),
+          loadedDetails(false),
+          wantedDetails(false),
           pending(false),
           failed(false),
           incompleteLoads(0) {}
@@ -201,17 +212,31 @@ struct Tile {
 struct Request {
     int tile;
     int lod;
+    bool details;
+    bool drive; // Only the ground for the car.
 };
 
 struct Result {
     int tile;
     int lod;
+    bool details;
     Mesh* mesh;
     vegetation::Data* plants;
     models::Data* structures;
     models::Data* roadsData;
     GroundData* groundData;
+
+    bool drive;
+    car::Ground* driveGround;
 };
+
+// The ground near the car. The drawn geometry can't be used for it, because
+// it is in graphics memory.
+struct DriveTile {
+    car::Ground* ground; // Null while loading, or if it cannot be loaded.
+    int lod;             // The one asked for last.
+};
+std::map<int, DriveTile> driveTiles;
 
 models::Layer buildings(models::BUILDINGS);
 models::Layer roads(models::ROADS);
@@ -225,6 +250,8 @@ HWND windowHandle = 0;
 HDC deviceContext = 0;
 HGLRC renderingContext = 0;
 GLuint fontBase = 0;
+std::string windowTitle = "Historyviewer";
+std::string logoFile; // Icon file, or empty to use the built-in one.
 int fontWidth = 9; // Width of one fixed-pitch character in pixels.
 
 int viewportWidth = 1100;
@@ -234,16 +261,14 @@ int viewportHeight = 750;
 bool running = true;
 bool helpVisible = true;
 bool wireframe = false;
-bool orbitMode = true;
+bool orbitMode = false;
 bool settingsVisible = false;
 bool fullScreen = false;
 int screenMode = 0; // Full screen mode in use, not the one in the menu.
 int selectedSetting = 0;
 
-bool leftDragging = false;
 bool rightDragging = false;
-int mouseX = 0;
-int mouseY = 0;
+bool mouseCaptured = false;
 
 bool keys[256] = { false };
 
@@ -252,12 +277,14 @@ Vec camera;
 Vec target;
 double yaw = 0;
 double pitch = -0.5;
-double orbitDistance = 800;
+double orbitDistance = 100;
 double movementSpeed = 80;
+const double MOUSE_SENSITIVITY = 0.003; // Radians for each pixel.
 
 // Terrain index and shared map origin.
 std::vector<Tile> tiles;
 std::string terrainFolder;
+bool exactTerrain = false; // The first level of the tiles is a mesh.
 
 double originX = 0;
 double originY = 0;
@@ -267,6 +294,7 @@ double originZ = 0;
 double loadRadius = 650;
 double unloadRadius = 850;
 double farPlane = 2000;
+double detailDistance = 300;
 size_t memoryBudget = 96 * 1024 * 1024;
 int lodBias = 1;
 double cacheFullDistance = 1e100; // Farthest distance the cache has room for.
@@ -302,8 +330,10 @@ bool initializeGroundMaterials(const std::string& folder) {
     if (!file) return false;
 
     std::string line;
-    if (!readLine(file, line) || line != "GROUND_MATERIALS_V1")
+    if (!readLine(file, line)
+        || (line != "GROUND_MATERIALS_V1" && line != "GROUND_MATERIALS_V2"))
         return false;
+    const bool hasSizes = line == "GROUND_MATERIALS_V2";
 
     unsigned int count = 0;
     if (!(file >> count) || count == 0 || count > 256)
@@ -314,6 +344,9 @@ bool initializeGroundMaterials(const std::string& folder) {
         GroundMaterial material;
         std::string relative;
         if (!(file >> material.id >> relative))
+            return false;
+        material.metres = 20;
+        if (hasSizes && (!(file >> material.metres) || material.metres <= 0))
             return false;
         material.texture = common::loadTexture(
             common::joinPath(folder, relative),
@@ -464,7 +497,53 @@ void finishIndices(Mesh* mesh) {
     }
 }
 
-// Read one selected terrain LOD on the background thread.
+// Read the mesh in the beginning of a TRN2 file, or skip it if mesh is null.
+bool readTerrainMesh(std::ifstream& file, Mesh* mesh) {
+    unsigned int vertexCount, indexCount;
+
+    if (!readUInt(file, vertexCount) || !readUInt(file, indexCount)
+        || vertexCount == 0 || vertexCount > 1000000
+        || indexCount == 0 || indexCount > 6000000
+        || indexCount % 3 != 0) {
+        return false;
+    }
+
+    if (!mesh) {
+        file.seekg(
+            (std::streamoff)vertexCount * sizeof(Vertex)
+                + (std::streamoff)indexCount * 4,
+            std::ios::cur
+        );
+        return !!file;
+    }
+
+    mesh->vertices.resize(vertexCount);
+    mesh->indices.resize(indexCount);
+
+    if (!readBytes(file, &mesh->vertices[0], vertexCount * sizeof(Vertex))
+        || !readBytes(file, &mesh->indices[0], indexCount * 4)) {
+        return false;
+    }
+
+    for (unsigned int i = 0; i < vertexCount; ++i) {
+        const float* values = &mesh->vertices[i].x;
+        for (int k = 0; k < 6; ++k) {
+            if (!finiteFloat(values[k]))
+                return false;
+        }
+        mesh->vertices[i].y -= (float)originZ;
+    }
+
+    for (unsigned int i = 0; i < indexCount; ++i) {
+        if (mesh->indices[i] >= vertexCount)
+            return false;
+    }
+
+    return true;
+}
+
+// Read one selected terrain LOD on the background thread. TRN1 files have
+// only height grids. In TRN2 files the first level is a mesh.
 Mesh* loadTerrain(const std::string& filename, int requestedLOD) {
     if (loaderShouldStop()) return 0;
 
@@ -477,7 +556,8 @@ Mesh* loadTerrain(const std::string& filename, int requestedLOD) {
     float elevationBounds[2];
 
     if (!readBytes(file, magic, 4)
-        || std::string(magic, 4) != "TRN1"
+        || (std::string(magic, 4) != "TRN1"
+            && std::string(magic, 4) != "TRN2")
         || !readUInt(file, levels)
         || levels < 1 || levels > 10
         || !readBytes(file, bounds, sizeof(bounds))
@@ -493,8 +573,21 @@ Mesh* loadTerrain(const std::string& filename, int requestedLOD) {
         0, std::min(requestedLOD, (int)levels - 1)
     );
 
+    const bool startsWithMesh = magic[3] == '2';
+
     for (unsigned int level = 0; level < levels; ++level) {
         if (loaderShouldStop()) return 0;
+
+        if (level == 0 && startsWithMesh) {
+            Mesh* mesh = selected == 0 ? new Mesh : 0;
+            if (!readTerrainMesh(file, mesh)) {
+                delete mesh;
+                return 0;
+            }
+            if (mesh)
+                return mesh;
+            continue;
+        }
 
         unsigned int columns, rows;
 
@@ -697,7 +790,8 @@ bool loadIndex(const std::string& folder) {
         magic.erase(magic.size() - 1);
     }
 
-    if (magic != "TERRAIN_INDEX_V1")
+    exactTerrain = magic == "TERRAIN_INDEX_V2";
+    if (!exactTerrain && magic != "TERRAIN_INDEX_V1")
         return false;
 
     unsigned int count;
@@ -740,6 +834,60 @@ bool loadIndex(const std::string& folder) {
 // Background loading
 // ---------------------------------------------------------------------------
 
+// Read the terrain and the roads of a tile for the car.
+car::Ground* loadDriveGround(const Tile& tile, int lod) {
+    Mesh* mesh = loadTerrain(tile.filename, lod);
+    if (!mesh)
+        return 0;
+
+    car::Ground* ground = new car::Ground(
+        tile.xmax - tile.xmin, tile.ymax - tile.ymin
+    );
+
+    for (size_t i = 0; i + 2 < mesh->indices.size(); i += 3) {
+        ground->add(
+            &mesh->vertices[mesh->indices[i]].x,
+            &mesh->vertices[mesh->indices[i + 1]].x,
+            &mesh->vertices[mesh->indices[i + 2]].x
+        );
+    }
+    delete mesh;
+
+    models::Data* data =
+        roads.load(tile.roadFilename, false, loaderShouldStop);
+
+    for (size_t i = 0; data && i < data->items.size(); ++i) {
+        const models::Item& item = data->items[i];
+        const float offset[3] = {
+            (float)(item.easting - tile.xmin),
+            (float)(item.elevation - originZ),
+            (float)(tile.ymax - item.northing)
+        };
+
+        for (unsigned int j = 0; j < item.groupCount; ++j) {
+            const models::Group& group = data->groups[item.firstGroup + j];
+            if (!roads.drivable(group.material))
+                continue;
+
+            for (unsigned int k = 0; k < group.count; k += 3) {
+                float corners[3][3];
+                for (int corner = 0; corner < 3; ++corner) {
+                    const models::Vertex& vertex =
+                        data->vertices[group.first + k + corner];
+                    corners[corner][0] = vertex.x + offset[0];
+                    corners[corner][1] = vertex.y + offset[1];
+                    corners[corner][2] = vertex.z + offset[2];
+                }
+                ground->add(corners[0], corners[1], corners[2]);
+            }
+        }
+    }
+    delete data;
+
+    ground->finish();
+    return ground;
+}
+
 // Load terrain plus any vegetation/buildings mapped to that terrain tile.
 // A missing building mapping is normal for the 100-building sample.
 DWORD WINAPI loaderMain(void*) {
@@ -765,6 +913,20 @@ DWORD WINAPI loaderMain(void*) {
         if (!available)
             continue;
 
+        if (request.drive) {
+            Result result = Result();
+            result.tile = request.tile;
+            result.lod = request.lod;
+            result.drive = true;
+            result.driveGround =
+                loadDriveGround(tiles[request.tile], request.lod);
+
+            EnterCriticalSection(&loaderLock);
+            results.push_back(result);
+            LeaveCriticalSection(&loaderLock);
+            continue;
+        }
+
         Mesh* mesh = loadTerrain(
             tiles[request.tile].filename,
             request.lod
@@ -785,6 +947,7 @@ DWORD WINAPI loaderMain(void*) {
         if (mesh && !loaderShouldStop()) {
             structures = buildings.load(
                 tiles[request.tile].buildingFilename,
+                request.details,
                 loaderShouldStop
             );
         }
@@ -792,6 +955,7 @@ DWORD WINAPI loaderMain(void*) {
         if (mesh && !loaderShouldStop()) {
             roadsData = roads.load(
                 tiles[request.tile].roadFilename,
+                request.details,
                 loaderShouldStop
             );
         }
@@ -812,9 +976,10 @@ DWORD WINAPI loaderMain(void*) {
             break;
         }
 
-        Result result;
+        Result result = Result();
         result.tile = request.tile;
         result.lod = request.lod;
+        result.details = request.details;
         result.mesh = mesh;
         result.plants = plants;
         result.structures = structures;
@@ -830,23 +995,97 @@ DWORD WINAPI loaderMain(void*) {
     return 0;
 }
 
-// Horizontal distance to a terrain tile's rectangular footprint.
-double tileDistance(const Tile& tile) {
+// Horizontal distance from a point to a terrain tile's rectangle.
+double tileDistance(const Tile& tile, double x, double z) {
     double x0 = tile.xmin - originX;
     double x1 = tile.xmax - originX;
     double z0 = originY - tile.ymax;
     double z1 = originY - tile.ymin;
 
     double dx = std::max(
-        x0 - camera.x,
-        std::max(0.0, camera.x - x1)
+        x0 - x,
+        std::max(0.0, x - x1)
     );
     double dz = std::max(
-        z0 - camera.z,
-        std::max(0.0, camera.z - z1)
+        z0 - z,
+        std::max(0.0, z - z1)
     );
 
     return std::sqrt(dx*dx + dz*dz);
+}
+
+double tileDistance(const Tile& tile) {
+    return tileDistance(tile, camera.x, camera.z);
+}
+
+// Keep the ground around the car loaded, before the tiles that are drawn.
+void updateDriveTiles() {
+    const double loadDistance = 60;
+    const double dropDistance = 120;
+
+    std::map<int, DriveTile>::iterator item = driveTiles.begin();
+    while (item != driveTiles.end()) {
+        if (!car::driving
+            || tileDistance(tiles[item->first], car::x, car::z)
+                > dropDistance) {
+            delete item->second.ground;
+            driveTiles.erase(item++);
+        } else {
+            ++item;
+        }
+    }
+
+    if (!car::driving)
+        return;
+
+    // The same level as is drawn next to the camera.
+    const int lod = exactTerrain ? std::max(0, lodBias - 2) : lodBias;
+
+    for (size_t i = 0; i < tiles.size(); ++i) {
+        const double distance = tileDistance(tiles[i], car::x, car::z);
+        if (distance > loadDistance)
+            continue;
+
+        item = driveTiles.find((int)i);
+        if (item != driveTiles.end() && item->second.lod == lod)
+            continue;
+
+        if (item == driveTiles.end()) {
+            DriveTile added = { 0, lod };
+            driveTiles[(int)i] = added;
+        } else {
+            item->second.lod = lod;
+        }
+
+        Request request = { (int)i, lod, false, true };
+        EnterCriticalSection(&loaderLock);
+        // The tile under the car first.
+        requests.insert(
+            distance > 0 ? requests.end() : requests.begin(), request
+        );
+        LeaveCriticalSection(&loaderLock);
+        SetEvent(loaderEvent);
+    }
+}
+
+// Looks down from a little above y, so that a car can be both on a bridge
+// and under it.
+bool groundHeight(double x, double y, double z, double& result) {
+    std::map<int, DriveTile>::const_iterator item;
+    for (item = driveTiles.begin(); item != driveTiles.end(); ++item) {
+        const Tile& tile = tiles[item->first];
+        if (item->second.ground
+            && tileDistance(tile, x, z) == 0
+            && item->second.ground->height(
+                x - (tile.xmin - originX),
+                z - (originY - tile.ymax),
+                y + 1.5,
+                result
+            )) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // True when every data file indexed for this terrain tile is loaded.
@@ -906,6 +1145,19 @@ void updateStreaming() {
         Result& result = completed[i];
         Tile& tile = tiles[result.tile];
 
+        if (result.drive) {
+            std::map<int, DriveTile>::iterator found =
+                driveTiles.find(result.tile);
+            if (found != driveTiles.end()
+                && found->second.lod == result.lod) {
+                delete found->second.ground;
+                found->second.ground = result.driveGround;
+            } else {
+                delete result.driveGround;
+            }
+            continue;
+        }
+
         tile.pending = false;
 
         if (!result.mesh) {
@@ -946,6 +1198,7 @@ void updateStreaming() {
             tile.roadsData->upload();
 
         tile.loadedLOD = result.lod;
+        tile.loadedDetails = result.details;
 
         if (tileComplete(tile))
             tile.incompleteLoads = 0;
@@ -1048,11 +1301,23 @@ void updateStreaming() {
         if (distance > 800) ++lod;
         lod = std::min(lod, 4);
 
+        // Height grids do not follow the edges of roads, which would show
+        // next to the camera.
+        if (exactTerrain && distance < 75)
+            lod = std::max(0, lodBias - 2);
+
         tile.wantedLOD = lod;
+
+        // Small parts are loaded a little before they come into view, and
+        // dropped only well after. Older data has none.
+        tile.wantedDetails = !exactTerrain
+            || distance < detailDistance
+                + (tile.mesh && tile.loadedDetails ? 150 : 50);
 
         bool needs =
             !tile.mesh
             || tile.loadedLOD != lod
+            || tile.loadedDetails != tile.wantedDetails
             || !tileReady(tile);
 
         // Tiles beyond the distance where the cache filled up would only be
@@ -1084,6 +1349,8 @@ void updateStreaming() {
         Request request;
         request.tile = best;
         request.lod = tiles[best].wantedLOD;
+        request.details = tiles[best].wantedDetails;
+        request.drive = false;
 
         tiles[best].pending = true;
         requests.push_back(request);
@@ -1109,31 +1376,95 @@ void updateOrbitCamera() {
     camera = target - forwardVector() * orbitDistance;
 }
 
-void homeCamera() {
+// Start in flight mode, low over the middle of the area.
+void placeStartCamera() {
     double xmin = tiles[0].xmin;
     double xmax = tiles[0].xmax;
     double ymin = tiles[0].ymin;
     double ymax = tiles[0].ymax;
-    double highest = tiles[0].zmax;
 
     for (size_t i = 1; i < tiles.size(); ++i) {
         xmin = std::min(xmin, tiles[i].xmin);
         xmax = std::max(xmax, tiles[i].xmax);
         ymin = std::min(ymin, tiles[i].ymin);
         ymax = std::max(ymax, tiles[i].ymax);
-        highest = std::max(highest, tiles[i].zmax);
     }
 
-    target = Vec(
-        (xmin + xmax) * 0.5 - originX,
-        highest - originZ,
-        originY - (ymin + ymax) * 0.5
-    );
+    camera.x = (xmin + xmax) * 0.5 - originX;
+    camera.z = originY - (ymin + ymax) * 0.5;
 
-    orbitDistance = loadRadius * 0.8;
+    // The middle may be outside all tiles, so take the nearest one.
+    size_t nearest = 0;
+    for (size_t i = 1; i < tiles.size(); ++i) {
+        if (tileDistance(tiles[i]) < tileDistance(tiles[nearest]))
+            nearest = i;
+    }
+    if (tileDistance(tiles[nearest]) > 0) {
+        camera.x =
+            (tiles[nearest].xmin + tiles[nearest].xmax) * 0.5 - originX;
+        camera.z =
+            originY - (tiles[nearest].ymin + tiles[nearest].ymax) * 0.5;
+    }
+
+    camera.y = tiles[nearest].zmax - originZ + 40;
     yaw = 0;
-    pitch = -0.55;
-    updateOrbitCamera();
+    pitch = -0.3;
+}
+
+// ---------------------------------------------------------------------------
+// Mouse
+// ---------------------------------------------------------------------------
+
+// While the mouse is captured, it is hidden and stays in the window, and
+// moving it turns the camera without a button.
+
+POINT windowCentre() {
+    POINT centre = { viewportWidth / 2, viewportHeight / 2 };
+    return centre;
+}
+
+void releaseMouse() {
+    if (!mouseCaptured)
+        return;
+    mouseCaptured = false;
+    ClipCursor(0);
+    ShowCursor(TRUE);
+}
+
+void captureMouse() {
+    RECT area;
+    GetClientRect(windowHandle, &area);
+    MapWindowPoints(windowHandle, 0, (POINT*)&area, 2);
+    ClipCursor(&area);
+
+    POINT centre = windowCentre();
+    ClientToScreen(windowHandle, &centre);
+    SetCursorPos(centre.x, centre.y);
+
+    if (!mouseCaptured) {
+        mouseCaptured = true;
+        ShowCursor(FALSE);
+    }
+}
+
+// The menu and other programs get the mouse. It is taken back only after
+// the button is up, so that the title bar can still be used.
+void updateMouseCapture() {
+    const bool wanted = !settingsVisible
+        && GetForegroundWindow() == windowHandle
+        && !IsIconic(windowHandle);
+
+    if (!wanted)
+        releaseMouse();
+    else if (!mouseCaptured && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000))
+        captureMouse();
+}
+
+void showMessage(const char* message, const char* title) {
+    releaseMouse();
+    MessageBoxA(
+        windowHandle, message, title, MB_OK | MB_ICONINFORMATION
+    );
 }
 
 // Move the camera to a tile in the partial building dataset.
@@ -1158,11 +1489,9 @@ void focusBuildingSample() {
         return;
     }
 
-    MessageBoxA(
-        windowHandle,
+    showMessage(
         "No building files match the loaded terrain tiles.",
-        "Building sample",
-        MB_OK | MB_ICONINFORMATION
+        "Building sample"
     );
 }
 
@@ -1176,7 +1505,50 @@ void switchCamera() {
     }
 }
 
+// Get out. The camera stays where it is.
+void leaveCar() {
+    if (!car::driving)
+        return;
+    car::leave();
+    if (orbitMode) {
+        orbitDistance = 7;
+        target = camera + forwardVector() * orbitDistance;
+    }
+}
+
+// Put the car on the ground at the camera, or in orbit mode at the point
+// that the camera turns around.
+void enterCar() {
+    const Vec place = orbitMode ? target : camera;
+
+    for (size_t i = 0; i < tiles.size(); ++i) {
+        if (tileDistance(tiles[i], place.x, place.z) == 0) {
+            car::loadSettings(common::programFolder() + "\\car.ini");
+            car::enter(place.x, place.y, place.z, yaw);
+            return;
+        }
+    }
+
+    showMessage("There is no ground here to drive on.", "Car");
+}
+
+void updateCar(double dt) {
+    const car::Controls controls = {
+        keys['W'], keys['S'], keys['A'], keys['D']
+    };
+    car::update(dt, controls, groundHeight);
+
+    double position[3];
+    car::placeCamera(groundHeight, position, yaw, pitch);
+    camera = Vec(position[0], position[1], position[2]);
+}
+
 void updateCamera(double dt) {
+    if (car::driving) {
+        updateCar(dt);
+        return;
+    }
+
     double speed = movementSpeed * dt;
 
     if (keys[VK_SHIFT])
@@ -1286,6 +1658,9 @@ void applyViewerSettings() {
     buildings.setMaximumDistance(
         farPlane * value[settings::BUILDING_DISTANCE] / 100
     );
+    detailDistance = value[settings::DETAIL_DISTANCE];
+    buildings.setDetailDistance(detailDistance);
+    roads.setDetailDistance(detailDistance);
     roads.setMaximumDistance(
         farPlane * value[settings::ROAD_DISTANCE] / 100
     );
@@ -1317,6 +1692,18 @@ void changeSetting(int direction) {
         return;
     }
 
+    if (selectedSetting == settings::SAVE) {
+        if (direction > 0)
+            settings::save();
+        return;
+    }
+
+    if (selectedSetting == settings::LOAD) {
+        if (direction > 0 && settings::load())
+            applyViewerSettings();
+        return;
+    }
+
     settings::change(selectedSetting, direction);
     applyViewerSettings();
 }
@@ -1324,7 +1711,6 @@ void changeSetting(int direction) {
 void closeSettingsMenu() {
     settingsVisible = false;
     selectedSetting = 0;
-    settings::save();
 }
 
 // ---------------------------------------------------------------------------
@@ -1403,7 +1789,7 @@ void drawOverlay() {
     std::sprintf(
         line,
         "%s | %.0f FPS | %d tiles | %lu terrain triangles | %.1f MB cache",
-        orbitMode ? "Orbit" : "Flight",
+        car::driving ? "Car" : orbitMode ? "Orbit" : "Flight",
         fps,
         drawnTiles,
         drawnTriangles,
@@ -1411,22 +1797,33 @@ void drawOverlay() {
     );
     lines.push_back(line);
 
-    if (helpVisible) {
+    if (car::driving) {
+        std::sprintf(
+            line,
+            "C: leave the car  WASD: drive  Mouse: look  Wheel: zoom  |  "
+            "%.0f km/h",
+            car::speedKmh()
+        );
+        lines.push_back(line);
+    } else if (helpVisible) {
         lines.push_back(
             "Tab: camera  F1: help  F2: wireframe  F3: vegetation  "
             "F4: buildings  F6: roads"
         );
         lines.push_back(
-            "WASD: move    Q/E: down/up    Shift: faster"
+            "WASD: move    Q/E: down/up    Shift: faster    Mouse: look"
         );
         lines.push_back(
-            "Flight: right-drag look; wheel changes speed"
+            "Flight: wheel changes speed"
         );
         lines.push_back(
-            "Orbit: left-drag rotate; right-drag pan; wheel zoom"
+            "Orbit: right-drag pan; wheel zoom"
         );
         lines.push_back(
-            "Home: world view  F5: building sample  Esc: settings"
+            car::available()
+                ? "F5: building sample  C: drive a car  Esc: settings  "
+                  "Home: exit"
+                : "F5: building sample  Esc: settings  Home: exit"
         );
     }
 
@@ -1550,7 +1947,7 @@ void drawSettingsMenu() {
     const int width = menu.width;
     const int bottom = top + 80 + menu.rowCount * menu.rowHeight;
 
-    glColor4f(0.16f, 0.16f, 0.16f, 1.0f);
+    glColor4f(0.16f, 0.16f, 0.16f, 0.85f);
     glBegin(GL_QUADS);
     glVertex2i(left, top);
     glVertex2i(left + width, top);
@@ -1571,7 +1968,7 @@ void drawSettingsMenu() {
     text(left + 24, top + 32, "Historyviewer settings");
     text(
         left + 24, top + 52,
-        "Up/Down select  Left/Right change  Enter activate  Esc close"
+        "Up/Down select  Left/Right change  Enter use  Esc close"
     );
 
     for (int row = 0; row < menu.rowCount; ++row) {
@@ -1621,7 +2018,7 @@ void useFog(bool on) {
 
 // A dome around the camera: the background colour at the horizon, darker
 // and bluer above. Below the horizon the plain background remains.
-void drawSky() {
+void drawSky(double size) {
     const int sides = 24;
     const int rings = 3;
     const double angles[rings + 1] = { 0, 0.25, 0.7, PI / 2 };
@@ -1641,11 +2038,11 @@ void drawSky() {
         for (int side = 0; side <= sides; ++side) {
             double direction = 2 * PI * side / sides;
             for (int k = 0; k < 2; ++k) {
-                double radius = 10 * std::cos(angles[ring + k]);
+                double radius = size * std::cos(angles[ring + k]);
                 glColor3fv(colours[ring + k]);
                 glVertex3d(
                     radius * std::sin(direction),
-                    10 * std::sin(angles[ring + k]),
+                    size * std::sin(angles[ring + k]),
                     radius * std::cos(direction)
                 );
             }
@@ -1655,6 +2052,22 @@ void drawSky() {
 
     glEnable(GL_CULL_FACE);
     glEnable(GL_DEPTH_TEST);
+}
+
+// Repeat the ground texture across the tile. The repeats continue from one
+// tile to the next even when the tile is not a multiple of their size.
+void useGroundScale(const Tile& tile, double metres) {
+    const double east = (tile.xmin - originX) / metres;
+    const double south = (originY - tile.ymax) / metres;
+    const GLfloat scale = (GLfloat)(1 / metres);
+    const GLfloat sPlane[] = {
+        scale, 0, 0, (GLfloat)(east - std::floor(east))
+    };
+    const GLfloat tPlane[] = {
+        0, 0, scale, (GLfloat)(south - std::floor(south))
+    };
+    glTexGenfv(GL_S, GL_OBJECT_PLANE, sPlane);
+    glTexGenfv(GL_T, GL_OBJECT_PLANE, tPlane);
 }
 
 void plainGroundColour(float brightness) {
@@ -1679,6 +2092,37 @@ void drawTerrain(const Mesh& mesh, unsigned int first, unsigned int count) {
     );
 }
 
+// Nearest distance that is drawn. The graphics card can tell surfaces apart
+// far away only if nothing close is drawn, so it grows as the camera rises
+// above the city. Otherwise roads and ground flicker through each other.
+double nearestDistance() {
+    if (car::driving)
+        return 0.5; // The camera can be close to the car and the ground.
+
+    // Chimneys and masts may reach this far above the ground.
+    const double tallest = 120;
+    double nearest = farPlane;
+
+    for (size_t i = 0; i < tiles.size(); ++i) {
+        const double beside = tileDistance(tiles[i]);
+        if (beside >= nearest)
+            continue;
+        const double above = std::max(
+            0.0, camera.y - (tiles[i].zmax - originZ + tallest)
+        );
+        nearest = std::min(
+            nearest, std::sqrt(beside * beside + above * above)
+        );
+    }
+
+    // The corners of the view are farther away than its middle, where the
+    // limit is measured.
+    const double wide = (double)viewportWidth / viewportHeight;
+    const double half = std::tan(60.0 * PI / 360.0);
+    const double corner = std::sqrt(1 + half * half * (1 + wide * wide));
+    return std::max(1.0, std::min(nearest / corner, farPlane * 0.2));
+}
+
 void render() {
     glViewport(0, 0, viewportWidth, viewportHeight);
     glClearColor(
@@ -1692,7 +2136,7 @@ void render() {
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
 
-    double nearPlane = 1.0;
+    double nearPlane = nearestDistance();
     double halfHeight =
         nearPlane * std::tan(60.0 * PI / 360.0);
     double halfWidth =
@@ -1723,7 +2167,7 @@ void render() {
     extractFrustum();
 
     if (settings::values[settings::SKY])
-        drawSky();
+        drawSky(nearPlane * 4); // Inside the drawn distances.
     useFog(true);
 
     GLfloat lightPosition[] = {
@@ -1768,18 +2212,16 @@ void render() {
     drawnTiles = 0;
     drawnTriangles = 0;
 
-    // Ground textures repeat every 20 metres.
-    const GLfloat sPlane[] = { 0.05f, 0.0f, 0.0f, 0.0f };
-    const GLfloat tPlane[] = { 0.0f, 0.0f, 0.05f, 0.0f };
     glTexGeni(GL_S, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
     glTexGeni(GL_T, GL_TEXTURE_GEN_MODE, GL_OBJECT_LINEAR);
-    glTexGenfv(GL_S, GL_OBJECT_PLANE, sPlane);
-    glTexGenfv(GL_T, GL_OBJECT_PLANE, tPlane);
     glEnable(GL_TEXTURE_GEN_S);
     glEnable(GL_TEXTURE_GEN_T);
     glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
 
-    // Terrain.
+    // Terrain. It is moved a little away in depth, so that roads just above
+    // it win far away.
+    glEnable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(1, 2);
     for (size_t i = 0; i < tiles.size(); ++i) {
         Tile& tile = tiles[i];
 
@@ -1819,6 +2261,7 @@ void render() {
                     GL_TEXTURE_2D,
                     groundMaterials[group.material].texture
                 );
+                useGroundScale(tile, groundMaterials[group.material].metres);
                 glColor3f(brightness, brightness, brightness);
             }
             drawTerrain(mesh, group.first, group.count);
@@ -1840,6 +2283,7 @@ void render() {
             (unsigned long)(mesh.indexCount / 3);
     }
 
+    glDisable(GL_POLYGON_OFFSET_FILL);
     glDisableClientState(GL_VERTEX_ARRAY);
     glDisableClientState(GL_NORMAL_ARRAY);
     glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
@@ -1864,6 +2308,8 @@ void render() {
     }
     roads.end();
 
+    car::render(camera.x, camera.y, camera.z, wireframe);
+
     // Opaque buildings must be drawn before alpha-tested plants.
     buildings.begin(wireframe, lighting);
     for (size_t i = 0; i < tiles.size(); ++i) {
@@ -1880,7 +2326,7 @@ void render() {
     vegetation::draw();
     useFog(false);
 
-    if (orbitMode) {
+    if (orbitMode && !car::driving) {
         glDisable(GL_LIGHTING);
         glColor3f(1, 0.5f, 0.1f);
 
@@ -1950,6 +2396,13 @@ LRESULT CALLBACK windowProc(
             std::max(1, (int)LOWORD(lParam));
         viewportHeight =
             std::max(1, (int)HIWORD(lParam));
+        if (mouseCaptured)
+            captureMouse();
+        return 0;
+
+    case WM_MOVE:
+        if (mouseCaptured)
+            captureMouse();
         return 0;
 
     case WM_ACTIVATEAPP:
@@ -1969,12 +2422,24 @@ LRESULT CALLBACK windowProc(
         for (int i = 0; i < 256; ++i)
             keys[i] = false;
 
-        leftDragging = false;
         rightDragging = false;
-        ReleaseCapture();
+        releaseMouse();
         return 0;
 
     case WM_KEYDOWN:
+        if (wParam == VK_HOME) {
+            running = false;
+            return 0;
+        }
+
+        // The menu does not use these, so moving works while it is open.
+        if (wParam == 'W' || wParam == 'A' || wParam == 'S'
+            || wParam == 'D' || wParam == 'Q' || wParam == 'E'
+            || wParam == VK_SHIFT) {
+            keys[wParam] = true;
+            return 0;
+        }
+
         if (settingsVisible) {
             const bool repeated = (lParam & (1L << 30)) != 0;
 
@@ -1997,17 +2462,11 @@ LRESULT CALLBACK windowProc(
             return 0;
         }
 
-        if (wParam < 256)
-            keys[wParam] = true;
-
         // Ignore repeats for actions that toggle a state.
         if (!(lParam & (1L << 30))) {
             if (wParam == VK_ESCAPE) {
                 settingsVisible = true;
-                leftDragging = false;
                 rightDragging = false;
-                for (int i = 0; i < 256; ++i)
-                    keys[i] = false;
             }
 
             if (wParam == VK_F1)
@@ -2024,6 +2483,16 @@ LRESULT CALLBACK windowProc(
                 buildings.enabled =
                     !buildings.enabled;
 
+            if (wParam == 'C' && car::available()) {
+                if (car::driving)
+                    leaveCar();
+                else
+                    enterCar();
+            }
+
+            if (wParam == VK_F5 || wParam == VK_TAB)
+                leaveCar();
+
             if (wParam == VK_F5)
                 focusBuildingSample();
 
@@ -2032,9 +2501,6 @@ LRESULT CALLBACK windowProc(
 
             if (wParam == VK_TAB)
                 switchCamera();
-
-            if (wParam == VK_HOME)
-                homeCamera();
         }
 
         return 0;
@@ -2057,46 +2523,42 @@ LRESULT CALLBACK windowProc(
             return 0;
         }
 
-        if (message == WM_LBUTTONDOWN)
-            leftDragging = true;
-        else
+        if (message == WM_RBUTTONDOWN)
             rightDragging = true;
 
-        mouseX = (short)LOWORD(lParam);
-        mouseY = (short)HIWORD(lParam);
-        SetCapture(hwnd);
         return 0;
 
-    case WM_LBUTTONUP:
     case WM_RBUTTONUP:
-        if (message == WM_LBUTTONUP)
-            leftDragging = false;
-        else
-            rightDragging = false;
-
-        if (!leftDragging && !rightDragging)
-            ReleaseCapture();
-
+        rightDragging = false;
         return 0;
 
     case WM_MOUSEMOVE: {
-        int x = (short)LOWORD(lParam);
-        int y = (short)HIWORD(lParam);
-        int dx = x - mouseX;
-        int dy = y - mouseY;
+        if (!mouseCaptured)
+            return 0;
 
-        mouseX = x;
-        mouseY = y;
+        // The movement is measured from the middle of the window, where the
+        // mouse is then put back.
+        POINT centre = windowCentre();
+        int dx = (short)LOWORD(lParam) - centre.x;
+        int dy = (short)HIWORD(lParam) - centre.y;
+        if (dx == 0 && dy == 0)
+            return 0;
+        ClientToScreen(hwnd, &centre);
+        SetCursorPos(centre.x, centre.y);
 
-        if ((!orbitMode && rightDragging)
-            || (orbitMode && leftDragging)) {
-            yaw += dx * 0.005;
-            pitch -= dy * 0.005;
+        if (car::driving) {
+            car::turnCamera(dx, dy);
+            return 0;
+        }
+
+        if (!orbitMode || !rightDragging) {
+            yaw += dx * MOUSE_SENSITIVITY;
+            pitch -= dy * MOUSE_SENSITIVITY;
             pitch = std::max(
                 -1.50,
                 std::min(1.50, pitch)
             );
-        } else if (orbitMode && rightDragging) {
+        } else {
             Vec right(
                 std::cos(yaw), 0, std::sin(yaw)
             );
@@ -2126,6 +2588,11 @@ LRESULT CALLBACK windowProc(
             selectedSetting = std::max(0, std::min(
                 settings::COUNT - 1, selectedSetting - (int)steps
             ));
+            return 0;
+        }
+
+        if (car::driving) {
+            car::zoomCamera(steps);
             return 0;
         }
 
@@ -2168,7 +2635,7 @@ int launcherResult = -1; // 1 start, 0 closed, -1 still open.
 
 enum {
     BUTTON_PRESET = 101, // One for each preset.
-    BUTTON_LAST = 110,
+    BUTTON_CUSTOM = 110,
     BOX_FULL_SCREEN,
     LIST_RESOLUTION
 };
@@ -2184,7 +2651,13 @@ LRESULT CALLBACK launcherProc(
         bool preset = id >= BUTTON_PRESET
             && id < BUTTON_PRESET + settings::PRESET_COUNT;
 
-        if (preset || id == BUTTON_LAST) {
+        if (preset || id == BUTTON_CUSTOM) {
+            // The file was read when this window opened.
+            if (preset) {
+                settings::useDefaults();
+                settings::usePreset(id - BUTTON_PRESET);
+            }
+
             settings::values[settings::FULL_SCREEN] =
                 IsDlgButtonChecked(hwnd, BOX_FULL_SCREEN) == BST_CHECKED;
 
@@ -2194,8 +2667,6 @@ LRESULT CALLBACK launcherProc(
             if (mode >= 0)
                 settings::values[settings::RESOLUTION] = (int)mode;
 
-            if (preset)
-                settings::usePreset(id - BUTTON_PRESET);
             launcherResult = 1;
             DestroyWindow(hwnd);
         }
@@ -2211,6 +2682,81 @@ LRESULT CALLBACK launcherProc(
 
     return DefWindowProcA(
         hwnd, message, wParam, lParam
+    );
+}
+
+// Value in the program.ini that was built into the program.
+std::string builtInText(const std::string& key) {
+    HRSRC found = FindResourceA(0, "PROGRAM_INI", (LPCSTR)RT_RCDATA);
+    if (!found)
+        return "";
+
+    const char* data = (const char*)LockResource(LoadResource(0, found));
+    std::istringstream lines(std::string(data, SizeofResource(0, found)));
+    std::string line;
+
+    while (std::getline(lines, line)) {
+        const size_t equals = line.find('=');
+        if (equals == std::string::npos
+            || line.substr(0, line.find_last_not_of(" \t", equals - 1) + 1)
+                != key) {
+            continue;
+        }
+        const size_t first = line.find_first_not_of(" \t", equals + 1);
+        const size_t last = line.find_last_not_of(" \t\r");
+        return first == std::string::npos || last < first
+            ? "" : line.substr(first, last - first + 1);
+    }
+    return "";
+}
+
+// Read the name and the logo of the shown city. A file next to the program,
+// or in one of the three folders above it, replaces the built-in ones.
+void loadProgramInfo() {
+    std::string name = builtInText("name");
+    std::string folder = common::programFolder();
+
+    for (int i = 0; i < 4; ++i, folder += "\\..") {
+        const std::string file = folder + "\\" + programFile;
+        if (!common::fileExists(file))
+            continue;
+
+        name = common::iniText(file, "Program", "name");
+        const std::string logo = common::iniText(file, "Program", "logo");
+        if (!logo.empty())
+            logoFile = common::joinPath(folder, logo);
+        break;
+    }
+
+    if (!name.empty())
+        windowTitle += " - " + name;
+}
+
+// The logo in one size, or null without a logo.
+HICON loadLogo(int size) {
+    HANDLE logo = 0;
+    if (!logoFile.empty()) {
+        logo = LoadImageA(
+            0, logoFile.c_str(), IMAGE_ICON, size, size, LR_LOADFROMFILE
+        );
+    }
+    if (!logo) {
+        logo = LoadImageA(
+            GetModuleHandleA(0), MAKEINTRESOURCEA(1), IMAGE_ICON,
+            size, size, 0
+        );
+    }
+    return (HICON)logo;
+}
+
+void setWindowIcons(HWND window) {
+    SendMessageA(
+        window, WM_SETICON, ICON_BIG,
+        (LPARAM)loadLogo(GetSystemMetrics(SM_CXICON))
+    );
+    SendMessageA(
+        window, WM_SETICON, ICON_SMALL,
+        (LPARAM)loadLogo(GetSystemMetrics(SM_CXSMICON))
     );
 }
 
@@ -2232,7 +2778,10 @@ HWND addControl(
 
 // Let the user choose the graphics settings. Returns false if they closed
 // the window instead.
-bool chooseSettings(HINSTANCE instance, bool settingsSaved) {
+bool chooseSettings(HINSTANCE instance) {
+    settings::useDefaults();
+    const bool settingsSaved = settings::load();
+
     WNDCLASSA wc;
     ZeroMemory(&wc, sizeof(wc));
 
@@ -2247,7 +2796,7 @@ bool chooseSettings(HINSTANCE instance, bool settingsSaved) {
 
     HWND launcher = CreateWindowA(
         wc.lpszClassName,
-        "Historyviewer - graphics",
+        windowTitle.c_str(),
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
         CW_USEDEFAULT, CW_USEDEFAULT,
         570, 225,
@@ -2256,6 +2805,7 @@ bool chooseSettings(HINSTANCE instance, bool settingsSaved) {
 
     if (!launcher)
         return false;
+    setWindowIcons(launcher);
 
     addControl(
         launcher, "STATIC",
@@ -2271,11 +2821,20 @@ bool chooseSettings(HINSTANCE instance, bool settingsSaved) {
         );
     }
 
-    HWND last = addControl(
-        launcher, "BUTTON", "Use the last settings",
-        BS_PUSHBUTTON | WS_TABSTOP, 20, 100, 202, 35, BUTTON_LAST
+    HWND custom = addControl(
+        launcher, "BUTTON",
+        settingsSaved ? "Custom settings" : "No settings file found",
+        BS_PUSHBUTTON | WS_TABSTOP, 20, 100, 202, 35, BUTTON_CUSTOM
     );
-    EnableWindow(last, settingsSaved);
+    EnableWindow(custom, settingsSaved);
+
+    if (HICON logo = loadLogo(64)) {
+        HWND picture = addControl(
+            launcher, "STATIC", "", SS_ICON,
+            470, 105, 64, 64, 0
+        );
+        SendMessageA(picture, STM_SETIMAGE, IMAGE_ICON, (LPARAM)logo);
+    }
 
     addControl(
         launcher, "BUTTON", "Full screen",
@@ -2307,7 +2866,7 @@ bool chooseSettings(HINSTANCE instance, bool settingsSaved) {
 
     ShowWindow(launcher, SW_SHOW);
     if (settingsSaved)
-        SetFocus(last);
+        SetFocus(custom);
 
     MSG message;
 
@@ -2354,7 +2913,7 @@ bool initializeOpenGL(HINSTANCE instance) {
 
     windowHandle = CreateWindowA(
         wc.lpszClassName,
-        "Historyviewer",
+        windowTitle.c_str(),
         fullScreen ? WS_POPUP : WS_OVERLAPPEDWINDOW,
         fullScreen ? 0 : CW_USEDEFAULT,
         fullScreen ? 0 : CW_USEDEFAULT,
@@ -2364,6 +2923,7 @@ bool initializeOpenGL(HINSTANCE instance) {
 
     if (!windowHandle)
         return false;
+    setWindowIcons(windowHandle);
 
     deviceContext = GetDC(windowHandle);
 
@@ -2486,6 +3046,12 @@ std::string findDataFolder(
     const std::string& name,
     const std::string& indexFile
 ) {
+    // Data from the converter is all in one folder.
+    if (!terrainFolder.empty()
+        && common::fileExists(terrainFolder + "\\" + indexFile)) {
+        return terrainFolder;
+    }
+
     std::vector<std::string> places;
     if (!terrainFolder.empty())
         places.push_back(terrainFolder + "\\..");
@@ -2591,10 +3157,9 @@ int WINAPI WinMain(
         return 1;
     }
 
-    bool settingsSaved = settings::load();
-    if (!chooseSettings(instance, settingsSaved))
+    loadProgramInfo();
+    if (!chooseSettings(instance))
         return 0;
-    settings::save();
     settings::rememberStart();
 
     if (!initializeOpenGL(instance)) {
@@ -2759,6 +3324,13 @@ int WINAPI WinMain(
         );
     }
 
+    // The car is optional, and it is made by convert_wallroofer_tiles.py.
+    car::initialize(
+        findDataFolder("tapiola2000", "car\\vasa.car") + "\\car\\vasa.car"
+    );
+
+    car::loadSettings(common::programFolder() + "\\car.ini");
+
     // Start the worker only after the indexes and textures are ready.
     InitializeCriticalSection(&loaderLock);
 
@@ -2785,6 +3357,7 @@ int WINAPI WinMain(
 
         DeleteCriticalSection(&loaderLock);
 
+        car::shutdown();
         buildings.shutdown();
         roads.shutdown();
         vegetation::shutdown();
@@ -2802,7 +3375,7 @@ int WINAPI WinMain(
     }
 
     applyViewerSettings();
-    homeCamera();
+    placeStartCamera();
 
     LARGE_INTEGER frequency;
     LARGE_INTEGER previous;
@@ -2842,7 +3415,9 @@ int WINAPI WinMain(
         previous = now;
         dt = std::min(dt, 0.1);
 
+        updateMouseCapture();
         updateCamera(dt);
+        updateDriveTiles();
         updateStreaming();
         render();
 
@@ -2858,8 +3433,8 @@ int WINAPI WinMain(
         waitForNextFrame(now, frequency);
     }
     timeEndPeriod(1);
+    releaseMouse();
 
-    settings::save();
     if (fullScreen) {
         fullScreen = false;
         useScreenMode(false);
@@ -2915,8 +3490,12 @@ int WINAPI WinMain(
         delete results[i].structures;
         delete results[i].roadsData;
         delete results[i].groundData;
-
+        delete results[i].driveGround;
     }
+
+    std::map<int, DriveTile>::iterator item;
+    for (item = driveTiles.begin(); item != driveTiles.end(); ++item)
+        delete item->second.ground;
 
     // Release all resident tile data.
     for (size_t i = 0; i < tiles.size(); ++i) {
@@ -2934,6 +3513,7 @@ int WINAPI WinMain(
     if (fontBase)
         glDeleteLists(fontBase, 256);
 
+    car::shutdown();
     vegetation::shutdown();
     buildings.shutdown();
     roads.shutdown();

@@ -1,0 +1,6 @@
+// Built into the program, so that it has its name and logo in any folder.
+// Windows shows the first icon as the icon of the .exe file.
+1 ICON "logo/tapiola2000.ico"
+
+// Used when there is no program.ini near the program.
+PROGRAM_INI RCDATA "program.ini"

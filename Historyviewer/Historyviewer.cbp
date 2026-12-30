@@ -32,6 +32,7 @@
 		</Build>
 		<Compiler>
 			<Add option="-Wall" />
+			<Add option="-std=c++98" />
 		</Compiler>
 		<Linker>
 			<Add library="gdi32" />
@@ -40,6 +41,11 @@
 			<Add library="opengl32" />
 			<Add library="winmm" />
 		</Linker>
+		<Unit filename="Historyviewer.rc">
+			<Option compilerVar="WINDRES" />
+		</Unit>
+		<Unit filename="car.cpp" />
+		<Unit filename="car.h" />
 		<Unit filename="common.cpp" />
 		<Unit filename="common.h" />
 		<Unit filename="main.cpp" />
@@ -52,6 +58,7 @@
 		<Unit filename="settings.h" />
 		<Unit filename="vegetation.cpp" />
 		<Unit filename="vegetation.h" />
+		<Unit filename="xp_compat.cpp" />
 		<Extensions>
 			<code_completion />
 			<debugger />

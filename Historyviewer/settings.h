@@ -19,6 +19,7 @@ enum {
     CACHE,
     BUILDING_DISTANCE,
     ROAD_DISTANCE,
+    DETAIL_DISTANCE,
     PLANT_DISTANCE,
     TERRAIN_DETAIL,
     GROUND,
@@ -36,6 +37,8 @@ enum {
     LOADING,
     FULL_SCREEN,
     RESOLUTION,
+    SAVE, // These rows are buttons.
+    LOAD,
     EXIT,
     COUNT
 };
@@ -58,9 +61,14 @@ void fixDistances();
 const char* label(int index);
 std::string valueText(int index);
 
-// Read the settings file. Returns false if there is none yet.
+// Screen and speed settings of a computer where nothing has been saved.
+void useDefaults();
+
+// settings.ini next to the program. It is written only when the user asks for
+// it. load() returns false and changes nothing if there is no file.
+bool fileFound();
 bool load();
-void save();
+bool save();
 
 // Call after the start, so that the menu can tell which changes are waiting
 // for the next one.
