@@ -2017,7 +2017,7 @@ void useFog(bool on) {
 
 // A dome around the camera: the background colour at the horizon, darker
 // and bluer above. Below the horizon the plain background remains.
-void drawSky() {
+void drawSky(double size) {
     const int sides = 24;
     const int rings = 3;
     const double angles[rings + 1] = { 0, 0.25, 0.7, PI / 2 };
@@ -2037,11 +2037,11 @@ void drawSky() {
         for (int side = 0; side <= sides; ++side) {
             double direction = 2 * PI * side / sides;
             for (int k = 0; k < 2; ++k) {
-                double radius = 10 * std::cos(angles[ring + k]);
+                double radius = size * std::cos(angles[ring + k]);
                 glColor3fv(colours[ring + k]);
                 glVertex3d(
                     radius * std::sin(direction),
-                    10 * std::sin(angles[ring + k]),
+                    size * std::sin(angles[ring + k]),
                     radius * std::cos(direction)
                 );
             }
@@ -2091,6 +2091,37 @@ void drawTerrain(const Mesh& mesh, unsigned int first, unsigned int count) {
     );
 }
 
+// Nearest distance that is drawn. The graphics card can tell surfaces apart
+// far away only if nothing close is drawn, so it grows as the camera rises
+// above the city. Otherwise roads and ground flicker through each other.
+double nearestDistance() {
+    if (car::driving)
+        return 0.5; // The camera can be close to the car and the ground.
+
+    // Chimneys and masts may reach this far above the ground.
+    const double tallest = 120;
+    double nearest = farPlane;
+
+    for (size_t i = 0; i < tiles.size(); ++i) {
+        const double beside = tileDistance(tiles[i]);
+        if (beside >= nearest)
+            continue;
+        const double above = std::max(
+            0.0, camera.y - (tiles[i].zmax - originZ + tallest)
+        );
+        nearest = std::min(
+            nearest, std::sqrt(beside * beside + above * above)
+        );
+    }
+
+    // The corners of the view are farther away than its middle, where the
+    // limit is measured.
+    const double wide = (double)viewportWidth / viewportHeight;
+    const double half = std::tan(60.0 * PI / 360.0);
+    const double corner = std::sqrt(1 + half * half * (1 + wide * wide));
+    return std::max(1.0, std::min(nearest / corner, farPlane * 0.2));
+}
+
 void render() {
     glViewport(0, 0, viewportWidth, viewportHeight);
     glClearColor(
@@ -2104,8 +2135,7 @@ void render() {
     glMatrixMode(GL_PROJECTION);
     glLoadIdentity();
 
-    // The camera can be close to the car and the ground.
-    double nearPlane = car::driving ? 0.5 : 1.0;
+    double nearPlane = nearestDistance();
     double halfHeight =
         nearPlane * std::tan(60.0 * PI / 360.0);
     double halfWidth =
@@ -2136,7 +2166,7 @@ void render() {
     extractFrustum();
 
     if (settings::values[settings::SKY])
-        drawSky();
+        drawSky(nearPlane * 4); // Inside the drawn distances.
     useFog(true);
 
     GLfloat lightPosition[] = {
@@ -2187,7 +2217,10 @@ void render() {
     glEnable(GL_TEXTURE_GEN_T);
     glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
 
-    // Terrain.
+    // Terrain. It is moved a little away in depth, so that roads just above
+    // it win far away.
+    glEnable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(1, 2);
     for (size_t i = 0; i < tiles.size(); ++i) {
         Tile& tile = tiles[i];
 
@@ -2249,6 +2282,7 @@ void render() {
             (unsigned long)(mesh.indexCount / 3);
     }
 
+    glDisable(GL_POLYGON_OFFSET_FILL);
     glDisableClientState(GL_VERTEX_ARRAY);
     glDisableClientState(GL_NORMAL_ARRAY);
     glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);

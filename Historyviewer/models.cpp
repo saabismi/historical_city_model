@@ -496,6 +496,15 @@ void Layer::render(const Data* data, const View& view) {
             arraysReady = true;
         }
 
+        // Road markings and window frames are just above other surfaces.
+        // Moved a little closer in depth, they win over them.
+        if (item.detail) {
+            glEnable(GL_POLYGON_OFFSET_FILL);
+            glPolygonOffset(-1, -2);
+        } else {
+            glDisable(GL_POLYGON_OFFSET_FILL);
+        }
+
         glPushMatrix();
         glTranslated(position[0], position[1], position[2]);
 
